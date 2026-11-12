@@ -122,9 +122,11 @@ enum MailInlineImageSend {
         guard html.range(of: "data:", options: .caseInsensitive) != nil else {
             return Prepared(html: html, imageCount: 0, imageBytes: 0)
         }
-        let lower = html.lowercased()
-        guard !lower.contains("<!entity"), !lower.contains("<!doctype"), !html.contains("\0"),
-              let document = try? XMLDocument(data: Data(("<meta http-equiv=\"Content-Type\" content=\"text/html; charset=UTF-8\">" + html).utf8), options: [.documentTidyHTML, .nodeLoadExternalEntitiesNever]),
+        // Tokens replace only base64 runs, so these structural checks see the same markup.
+        let (tokenized, originals) = MailDataImageTokens.extract(html)
+        let lower = tokenized.lowercased()
+        guard !lower.contains("<!entity"), !lower.contains("<!doctype"), !tokenized.contains("\0"),
+              let document = try? XMLDocument(data: Data(("<meta http-equiv=\"Content-Type\" content=\"text/html; charset=UTF-8\">" + tokenized).utf8), options: [.documentTidyHTML, .nodeLoadExternalEntitiesNever]),
               let root = document.rootElement() else { throw Failure.malformedHTML }
         var nodes = 0, count = 0, bytes = 0
         var images: [Image] = [], indexes: [String: Int] = [:], decodedSources: [String: Int] = [:]
@@ -136,8 +138,8 @@ enum MailInlineImageSend {
             if let element = node as? XMLElement {
                 let tag = (element.name ?? "").lowercased()
                 if ignored.contains(tag) { continue }
-                if tag == "img", let source = element.attributes?.first(where: { ($0.name ?? "").lowercased() == "src" })?.stringValue,
-                   source.lowercased().hasPrefix("data:") {
+                if tag == "img", let raw = element.attributes?.first(where: { ($0.name ?? "").lowercased() == "src" })?.stringValue,
+                   case let source = originals[raw] ?? raw, source.lowercased().hasPrefix("data:") {
                     count += 1
                     if let index = decodedSources[source] { bytes += images[index].data.count }
                     else {

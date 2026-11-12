@@ -58,4 +58,23 @@ import Foundation
     for key in ["sentAt", "sentRemoteID", "sentOrigin"] { json.removeValue(forKey: key) }
     let decoded = try? JSONDecoder().decode(OutboxItem.self, from: JSONSerialization.data(withJSONObject: json))
     require(decoded != nil && decoded?.sentAt == nil, "legacy outbox loads without migration or invented send time")
+
+    // Outgoing mail detection (used to hide source IP and tint outgoing surfaces)
+    let incomingMessage = MailMessage(accountID: account.id, remoteID: "100", folderID: "500", id: "901",
+        origin: origin, subject: "incoming mail", sender: "customer@external.test", preview: "",
+        date: date, attachment: false, unread: false, threadID: "800")
+    let incomingDetail = MailDetail(message: incomingMessage, from: "Customer <customer@external.test>", to: "owner@example.test", cc: "", replyTo: "", html: "<p>hello</p>", attachments: [], inline: [])
+    require(!MailSentStatus.isOutgoing(incomingMessage, detail: incomingDetail, state: state), "incoming customer mail is not outgoing")
+
+    let outgoingMessage = MailMessage(accountID: account.id, remoteID: "100", folderID: "600", id: "902",
+        origin: origin, subject: "outgoing mail", sender: "owner@example.test", preview: "",
+        date: date, attachment: false, unread: false, threadID: "800")
+    let outgoingDetail = MailDetail(message: outgoingMessage, from: "owner@example.test", to: "customer@external.test", cc: "", replyTo: "", html: "<p>reply</p>", attachments: [], inline: [])
+    require(MailSentStatus.isOutgoing(outgoingMessage, detail: outgoingDetail, state: state), "sent folder message is outgoing")
+
+    let aliasOutgoingMessage = MailMessage(accountID: account.id, remoteID: "100", folderID: "500", id: "903",
+        origin: origin, subject: "sent as alias", sender: "sales@example.test", preview: "",
+        date: date, attachment: false, unread: false, threadID: "800")
+    state.sessions[account.id]?.addresses.append("sales@example.test")
+    require(MailSentStatus.isOutgoing(aliasOutgoingMessage, detail: nil, state: state), "sender matching account alias is outgoing")
 }

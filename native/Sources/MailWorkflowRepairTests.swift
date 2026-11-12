@@ -327,6 +327,66 @@ import AppKit
     state.closeInlineReply(save: false)
     require(state.inlineReplyModel == nil, "discarding inline reply clears inline reply model")
 
+    let draftAccount = state.accounts[0].id
+    // A reply opened by a click and never written to must not pile up as a draft.
+    func waitForDrafts(_ condition: () -> Bool) async {
+        let deadline = Date().addingTimeInterval(3)
+        while !condition() && Date() < deadline { try? await Task.sleep(nanoseconds: 30_000_000) }
+    }
+    let draftsBefore = Set(state.draftStore.all(accounts: [draftAccount]).map(\.id))
+    state.openReplyDraft(replySource, mode: .reply)
+    let untouchedID = state.inlineReplyModel?.draft.id
+    state.inlineReplyModel?.persistDraft()
+    await waitForDrafts { state.draftStore.all(accounts: [draftAccount]).contains { $0.id == untouchedID } }
+    state.closeInlineReply(save: true)
+    await waitForDrafts { !state.draftStore.all(accounts: [draftAccount]).contains { $0.id == untouchedID } }
+    require(untouchedID != nil && Set(state.draftStore.all(accounts: [draftAccount]).map(\.id)) == draftsBefore,
+            "closing an untouched reply removes its autosaved draft instead of keeping a blank one")
+    state.openReplyDraft(replySource, mode: .reply)
+    let editedID = state.inlineReplyModel?.draft.id
+    state.inlineReplyModel?.subject = "Re: Pricing for 2027"
+    state.closeInlineReply(save: true)
+    await waitForDrafts { state.draftStore.all(accounts: [draftAccount]).contains { $0.id == editedID } }
+    require(state.draftStore.all(accounts: [draftAccount]).first { $0.id == editedID }?.subject == "Re: Pricing for 2027",
+            "a reply the user changed is still saved on close")
+    if let editedID { try? state.draftStore.remove(editedID) }
+
+    // Blank-draft cleanup understands auto-filled reply and forward fields.
+    let quoteOnly = "<div><br></div><div data-ml-signature=\"true\">Kevin</div><div data-ml-quote=\"true\"><p>Original</p></div>"
+    func stored(_ mode: String, to: String = "", subject: String = "", html: String) -> String {
+        var value = MailDraft(accountID: draftAccount, from: "own@example.test", mode: mode, source: replySource, to: to, subject: subject, body: "")
+        value.htmlBody = html
+        try? state.draftStore.save(value)
+        return value.id
+    }
+    let blankReply = stored("reply", to: "sender@example.test", subject: "Re: Original", html: quoteOnly)
+    let writtenReply = stored("reply", to: "sender@example.test", subject: "Re: Original", html: "<p>Thanks, see attached.</p>" + quoteOnly)
+    let blankForward = stored("forward", subject: "Fwd: Original", html: quoteOnly)
+    let addressedForward = stored("forward", to: "colleague@example.test", subject: "Fwd: Original", html: quoteOnly)
+    let blankNew = stored("new", html: "<div><br></div>")
+    state.deleteEmptyDrafts()
+    let remaining = Set(state.draftStore.all(accounts: [draftAccount]).map(\.id))
+    require(!remaining.contains(blankReply) && !remaining.contains(blankForward) && !remaining.contains(blankNew),
+            "cleanup removes untouched reply, forward and new drafts")
+    require(remaining.contains(writtenReply) && remaining.contains(addressedForward),
+            "cleanup keeps replies with written text and addressed forwards")
+    for id in [writtenReply, addressedForward] { try? state.draftStore.remove(id) }
+
+    // Draft reads are memoized but always reflect saves, edits on disk and removals.
+    var memo = MailDraft(accountID: draftAccount, from: "own@example.test", mode: "new", source: nil, to: "", subject: "First", body: "")
+    try? state.draftStore.save(memo)
+    require(state.draftStore.all(accounts: [draftAccount]).first { $0.id == memo.id }?.subject == "First", "saved draft is listed")
+    memo.subject = "Second"; try? state.draftStore.save(memo)
+    require(state.draftStore.all(accounts: [draftAccount]).first { $0.id == memo.id }?.subject == "Second", "re-saved draft is not served stale")
+    var external = memo; external.subject = "Changed on disk, longer"
+    if let folder = try? state.draftStore.folder(memo.id) {
+        try? JSONEncoder().encode(external).write(to: folder.appendingPathComponent("draft.json"), options: .atomic)
+    }
+    require(state.draftStore.all(accounts: [draftAccount]).first { $0.id == memo.id }?.subject == "Changed on disk, longer",
+            "a draft rewritten outside the store is decoded again")
+    try? state.draftStore.remove(memo.id)
+    require(!state.draftStore.all(accounts: [draftAccount]).contains { $0.id == memo.id }, "removed draft disappears")
+
 }
 
 /// Reply/Forward reuses image bytes the reader already downloaded.

@@ -7,6 +7,49 @@ import FoundationXML
 /// Stylesheets support type/class/id, descendant and child selectors; rules are
 /// flattened into inline CSS. At-rules, pseudo selectors and CSS resource loads
 /// are intentionally unsupported. Parsing/size/complexity failures return nil.
+/// HTML tidy parsing slows to ~1 s per 5 MB when <img> tags carry base64 data:
+/// the parser walks every attribute byte. Image bytes never affect structure, so
+/// each quoted data-image src is swapped for a short per-call token before parsing
+/// and mapped back (then validated exactly as before) when the src is consumed.
+enum MailDataImageTokens {
+    private static let pattern = try! NSRegularExpression(
+        // Keep the base64 run a plain greedy `+`: ICU runs that as a single-state loop.
+        // Backreferences, `{n,}` and possessive forms keep per-character state and
+        // silently fail to match multi-megabyte images.
+        pattern: "(<img\\b[^<>]*?\\bsrc\\s*=\\s*)([\"'])(data:image/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+)(?=[\"'])",
+        options: [.caseInsensitive])
+
+    static func extract(_ html: String) -> (html: String, originals: [String: String]) {
+        guard html.utf8.count > 4096, html.range(of: "base64,", options: .caseInsensitive) != nil else { return (html, [:]) }
+        let source = html as NSString
+        let matches = pattern.matches(in: html, range: NSRange(location: 0, length: source.length))
+        guard !matches.isEmpty else { return (html, [:]) }
+        let prefix = "mldata-" + UUID().uuidString.lowercased() + "-"
+        var originals: [String: String] = [:]
+        let output = NSMutableString(capacity: source.length)
+        var cursor = 0
+        for (index, match) in matches.enumerated() {
+            let value = match.range(at: 3)
+            // The closing quote must match the opening one, as an unquoted run would.
+            let close = value.location + value.length
+            guard value.length >= 256, close < source.length, source.substring(with: NSRange(location: close, length: 1)) == source.substring(with: match.range(at: 2)) else { continue }
+            output.append(source.substring(with: NSRange(location: cursor, length: value.location - cursor)))
+            let token = prefix + String(index)
+            // NSString-bridged strings are read one UTF-16 unit at a time by Swift;
+            // make every multi-megabyte value native UTF-8 once, here.
+            var original = source.substring(with: value)
+            original.makeContiguousUTF8()
+            originals[token] = original
+            output.append(token)
+            cursor = value.location + value.length
+        }
+        output.append(source.substring(from: cursor))
+        var result = output as String
+        result.makeContiguousUTF8()
+        return (result, originals)
+    }
+}
+
 enum SignatureHTML {
     static let maximumBytes = 256 * 1024
     static let bodyMaximumBytes = MailBodyPolicy.maximumBytes
@@ -42,7 +85,8 @@ enum SignatureHTML {
     private static func sanitize(_ input: String, baseURL: URL?, maximumBytes: Int, maximumImageBytes: Int, maximumNodes: Int = 4096, maximumDepth: Int = 64, allowEmpty: Bool = false, imageReplacements: [String: String] = [:]) -> String? {
         guard input.utf8.count <= maximumBytes else { return nil }
         // Accept the inert HTML5 declaration; all DTD/entity declarations fail closed.
-        let html = input.replacingOccurrences(of: "<!doctype html>", with: "", options: .caseInsensitive)
+        let (tokenized, originals) = MailDataImageTokens.extract(input)
+        let html = tokenized.replacingOccurrences(of: "<!doctype html>", with: "", options: .caseInsensitive)
         guard !html.isEmpty, html.utf8.count <= maximumBytes,
               !html.contains("\0"), !html.lowercased().contains("<!entity"), !html.lowercased().contains("<!doctype"),
               let doc = try? XMLDocument(data: Data(("<meta http-equiv=\"Content-Type\" content=\"text/html; charset=UTF-8\">" + html).utf8), options: [.documentTidyHTML, .nodeLoadExternalEntitiesNever]),
@@ -100,6 +144,7 @@ enum SignatureHTML {
                 case "href" where tag == "a":
                     if let url = resourceURL(value, image: false, baseURL: baseURL) { attributes.append("href=\"\(escape(url))\"") }
                 case "src" where tag == "img":
+                    let value = originals[value] ?? value
                     if let url = resourceURL(imageReplacements[value] ?? value, image: true, baseURL: baseURL, maximumImageBytes: maximumImageBytes) { attributes.append("src=\"\(escape(url))\""); meaningful = true }
                 case "width", "height", "cellpadding", "cellspacing", "border", "colspan", "rowspan", "span":
                     if value.count <= 12 && value.allSatisfy({ $0.isASCII && ($0.isNumber || $0 == "." || $0 == "%") }) { attributes.append("\(name)=\"\(escape(value))\"") }
@@ -126,7 +171,9 @@ enum SignatureHTML {
     }
 
     private static func escape(_ value: String) -> String {
-        value.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;").replacingOccurrences(of: "\"", with: "&quot;").replacingOccurrences(of: "'", with: "&#39;")
+        // Validated data-image URLs are megabytes of base64 with nothing to escape.
+        guard value.utf8.contains(where: { $0 == 38 || $0 == 60 || $0 == 62 || $0 == 34 || $0 == 39 }) else { return value }
+        return value.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;").replacingOccurrences(of: "\"", with: "&quot;").replacingOccurrences(of: "'", with: "&#39;")
     }
 
     private static func resourceURL(_ raw: String, image: Bool, baseURL: URL?, maximumImageBytes: Int = 144 * 1024) -> String? {
@@ -142,8 +189,10 @@ enum SignatureHTML {
     }
 
     private static func validURL(_ raw: String, image: Bool, maximumImageBytes: Int = 144 * 1024) -> Bool {
-        guard !raw.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }), raw == raw.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
-        if image && raw.lowercased().hasPrefix("data:") {
+        // Data images are checked first without whole-string scans: the exact header
+        // match plus strict base64 decoding already reject control characters and
+        // whitespace, and these strings run to several megabytes.
+        if image && String(raw.prefix(5)).lowercased() == "data:" {
             guard let comma = raw.firstIndex(of: ",") else { return false }
             let header = raw[..<comma].lowercased()
             guard ["data:image/png;base64", "data:image/jpeg;base64", "data:image/gif;base64", "data:image/webp;base64"].contains(header) else { return false }
@@ -158,6 +207,7 @@ enum SignatureHTML {
             default: return bytes.count == 12 && bytes[0..<4].elementsEqual(Array("RIFF".utf8)) && bytes[8..<12].elementsEqual(Array("WEBP".utf8))
             }
         }
+        guard !raw.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }), raw == raw.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
         guard let url = URLComponents(string: raw), let scheme = url.scheme?.lowercased() else { return false }
         if scheme == "https" { return url.host?.isEmpty == false && url.user == nil && url.password == nil }
         return !image && ["mailto", "tel"].contains(scheme) && !raw.contains("\\")

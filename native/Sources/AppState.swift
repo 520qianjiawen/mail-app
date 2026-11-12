@@ -896,7 +896,7 @@ enum ListFilter: Int, CaseIterable, Identifiable {
     func open(_ row: MailMessage, preferLatest: Bool = false) {
         guard acceptsLifetimeReply(accountID: row.accountID, lifetime: syncLifetime) else { return }
         if let model = inlineReplyModel, model.draft.source?.message.key != row.key {
-            _ = model.persistDraft()
+            model.persistUnlessUntouched()
             inlineReplyModel = nil
         }
         // Conversation unread is aggregate presentation state, never server state.
@@ -1144,7 +1144,7 @@ enum ListFilter: Int, CaseIterable, Identifiable {
 
     func closeReader() {
         if let model = inlineReplyModel {
-            _ = model.persistDraft()
+            model.persistUnlessUntouched()
             inlineReplyModel = nil
         }
         openingToken = UUID()
@@ -1927,7 +1927,7 @@ enum ListFilter: Int, CaseIterable, Identifiable {
     func closeInlineReply(save: Bool = true) {
         guard let model = inlineReplyModel else { return }
         if save {
-            _ = model.persistDraft()
+            model.persistUnlessUntouched()
             inlineReplyModel = nil
         } else {
             model.discard()
@@ -2381,7 +2381,19 @@ enum ListFilter: Int, CaseIterable, Identifiable {
                 }
                 isBodyEmpty = plainBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             }
-            if !hasTo && !hasCc && !hasSubject && !hasFiles && isBodyEmpty {
+            // Reply/forward fields are filled in automatically: an untouched reply
+            // has recipients and "Re:" subject but nothing the user wrote. A forward
+            // carries the original attachments, so it counts as blank until it is
+            // addressed.
+            let blank: Bool
+            switch ComposeMode(rawValue: draft.mode) ?? .new {
+            case .reply, .replyAll: blank = isBodyEmpty && !hasFiles
+            case .forward: blank = isBodyEmpty && !hasTo && !hasCc
+            case .new, .edit: blank = !hasTo && !hasCc && !hasSubject && !hasFiles && isBodyEmpty
+            }
+            let open = Set(composeControllers.map(\.model.draft.id) + [inlineReplyModel?.draft.id].compactMap { $0 })
+            guard draft.state == "editing", draft.queuedItemID == nil, draft.cloudID == nil, !open.contains(draft.id) else { continue }
+            if blank {
                 try? draftStore.remove(draft.id)
                 count += 1
             }

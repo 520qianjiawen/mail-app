@@ -21,6 +21,23 @@ enum MailSentStatus {
     private static func valid(_ date: Date) -> Bool {
         date.timeIntervalSince1970.isFinite && date.timeIntervalSince1970 > 0
     }
+
+    @MainActor
+    static func isOutgoing(_ message: MailMessage, detail: MailDetail?, state: AppState) -> Bool {
+        if date(for: message, session: state.sessions[message.accountID], receipts: state.outboxStore.all()) != nil {
+            return true
+        }
+        if let session = state.sessions[message.accountID], session.sent?.id == message.folderID {
+            return true
+        }
+        let sender = detail?.from ?? message.fromAddress ?? message.sender
+        let senders = MailAddresses.extract(sender).map { $0.lowercased() }
+        guard senders.count == 1 else { return false }
+        let identities = state.sessions.values.flatMap { [$0.email] + $0.addresses }
+            + [state.email(for: message.accountID)]
+        let own = Set(identities.flatMap { MailAddresses.extract($0) }.map { $0.lowercased() })
+        return own.contains(senders[0])
+    }
 }
 
 struct MailSentStatusBanner: View {

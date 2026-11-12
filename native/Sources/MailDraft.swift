@@ -33,12 +33,39 @@ final class DraftStore {
         guard UUID(uuidString:id) != nil,id.count==36 else{throw MailFailure.response}
         return directory.appendingPathComponent(id,isDirectory:true)
     }
+    /// Reply drafts carry megabytes of quoted images, and views (sidebar counts,
+    /// drafts list) ask for every draft on each redraw. Decode a draft.json only
+    /// when its modification date or size changed; otherwise reuse the last value.
+    private struct Stamp: Equatable { let modified: Date; let size: Int }
+    private var decoded: [String: (stamp: Stamp, draft: MailDraft)] = [:]
+    private let memoLock = NSLock()
+    private func stamp(_ file: URL) -> Stamp? {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: file.path),
+              let modified = attributes[.modificationDate] as? Date,
+              let size = (attributes[.size] as? NSNumber)?.intValue else { return nil }
+        return Stamp(modified: modified, size: size)
+    }
     func all(accounts:Set<String>) -> [MailDraft] {
         let children=(try? FileManager.default.contentsOfDirectory(at:directory,includingPropertiesForKeys:nil)) ?? []
-        return children.compactMap {url in
-            guard let target=try? folder(url.lastPathComponent),target.path==url.standardizedFileURL.path,let data=try? Data(contentsOf:target.appendingPathComponent("draft.json")),let value=try? JSONDecoder().decode(MailDraft.self,from:data),value.id==url.lastPathComponent,accounts.contains(value.accountID) else{return nil}
+        memoLock.lock(); defer { memoLock.unlock() }
+        var seen = Set<String>()
+        let values: [MailDraft] = children.compactMap {url in
+            let id = url.lastPathComponent
+            guard let target=try? folder(id),target.path==url.standardizedFileURL.path else{return nil}
+            let file = target.appendingPathComponent("draft.json")
+            guard let current = stamp(file) else { return nil }
+            seen.insert(id)
+            let value: MailDraft
+            if let memo = decoded[id], memo.stamp == current { value = memo.draft }
+            else {
+                guard let data=try? Data(contentsOf:file),let fresh=try? JSONDecoder().decode(MailDraft.self,from:data) else{decoded[id]=nil;return nil}
+                decoded[id] = (current, fresh); value = fresh
+            }
+            guard value.id==id,accounts.contains(value.accountID) else{return nil}
             return value
-        }.sorted{$0.updated>$1.updated}
+        }
+        for id in decoded.keys where !seen.contains(id) { decoded[id] = nil }
+        return values.sorted{$0.updated>$1.updated}
     }
     func save(_ value:MailDraft) throws {
         let target=try folder(value.id)
@@ -46,9 +73,12 @@ final class DraftStore {
         let file=target.appendingPathComponent("draft.json"),data=try JSONEncoder().encode(value)
         try data.write(to:file,options:.atomic)
         try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:file.path)
+        memoLock.lock(); defer { memoLock.unlock() }
+        if let current = stamp(file) { decoded[value.id] = (current, value) } else { decoded[value.id] = nil }
     }
     func remove(_ id:String) throws {
         let target=try folder(id)
+        memoLock.lock(); decoded[id] = nil; memoLock.unlock()
         if FileManager.default.fileExists(atPath:target.path) {try FileManager.default.removeItem(at:target)}
     }
     func importFile(_ source:URL,id:String) throws -> URL {

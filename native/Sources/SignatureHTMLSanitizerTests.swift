@@ -2,6 +2,7 @@ import Foundation
 
 /// Pure synthetic fixtures only. Also callable from the app's focused test runner.
 func runSignatureHTMLSanitizerTests(_ require: (Bool, String) -> Void) {
+    runQuotedDataImageSpeedTests(require)
     let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Zl1sAAAAASUVORK5CYII="
     let company = """
     <!doctype html><html><head><style>
@@ -64,4 +65,33 @@ func runSignatureHTMLSanitizerTests(_ require: (Bool, String) -> Void) {
     require(inherited.contains("font-size:13pt;color:#123"), "body typography transfers to inert fragment wrapper")
     let divider = SignatureHTML.sanitize("<hr style='border:none;border-top:1.5px solid rgb(0, 122, 255);background:linear-gradient(to right, rgb(0, 122, 255), transparent);height:1.5px;margin:6px 0 10px 0;width:480px'><span>Signature</span>") ?? ""
     require(divider.contains("linear-gradient(to right, rgb(0, 122, 255), transparent)") && divider.contains("border-top:1.5px solid rgb(0, 122, 255)") && divider.contains("<hr"), "gradient divider line and hr tag are preserved")
+}
+
+/// Quoted replies carry megabytes of base64 images; parsing must not scale with them.
+func runQuotedDataImageSpeedTests(_ require: (Bool, String) -> Void) {
+    func image(_ count: Int, png: Bool) -> String {
+        var bytes = [UInt8](repeating: 0x5a, count: count)
+        let magic: [UInt8] = png ? [137, 80, 78, 71, 13, 10, 26, 10] : [255, 216, 255, 224]
+        for (index, byte) in magic.enumerated() { bytes[index] = byte }
+        return "data:image/\(png ? "png" : "jpeg");base64," + Data(bytes).base64EncodedString()
+    }
+    let first = image(1_800_000, png: true), second = image(1_000_000, png: false)
+    let text = String(repeating: "<p style=\"color:#333\">Dear team, <b>products</b> &amp; terms</p>", count: 120)
+    let html = "<div>" + text + "<img alt=\"a\" src=\"\(first)\"><img src='\(second)'><img src=\"\(first)\"></div>"
+    let started = Date()
+    let clean = SignatureHTML.sanitizeBody(html)
+    let checked = clean.flatMap { try? MailInlineImageSend.prepare($0) }
+    let text2 = clean.map(MailHTML.plainText) ?? ""
+    let elapsed = Date().timeIntervalSince(started)
+    require(clean?.contains("src=\"\(first)\"") == true && clean?.contains("src=\"\(second)\"") == true,
+            "quoted data images survive sanitization byte-for-byte")
+    require(clean?.contains("mldata-") == false && text2.contains("mldata-") == false, "image placeholders never leak into output")
+    require(checked?.imageCount == 3 && checked?.images.count == 2, "send preflight still counts and de-duplicates quoted images")
+    require(text2.contains("Dear team, products & terms") && !text2.contains("base64"), "plain text ignores image bytes")
+    require(elapsed < 1.5, "5 MB quoted-image reply prepares quickly (\(String(format: "%.2f", elapsed)) s)")
+    let forged = "<p>x</p><img src=\"mldata-00000000-0000-0000-0000-000000000000-0\">" + String(repeating: "<p>pad</p>", count: 600) + "<img src=\"\(first)\">"
+    require(SignatureHTML.sanitizeBody(forged)?.components(separatedBy: "data:image/png").count == 2,
+            "a forged placeholder in the source cannot pick up another image")
+    let broken = "<div>" + text + "<img src=\"data:image/png;base64,\(String(repeating: "A", count: 4000))\"></div>"
+    require(SignatureHTML.sanitizeBody(broken)?.contains("data:image") == false, "invalid image bytes are still dropped")
 }

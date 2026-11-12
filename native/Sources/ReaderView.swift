@@ -509,7 +509,9 @@ struct ReaderPane: View {
                 .menuStyle(.borderlessButton).menuIndicator(.hidden)
                 .help(sender)
                 .accessibilityLabel("发件人：\(sender)")
-                if let detail { MailSourceIPBadge(source: detail.sourceIP) }
+                if let detail, !conversationIsOutgoing(message, detail: detail, state: state) {
+                    MailSourceIPBadge(source: detail.sourceIP)
+                }
                 Button {
                     withAnimation(.easeOut(duration: 0.16)) { showRecipients.toggle() }
                 } label: {
@@ -1326,15 +1328,7 @@ struct AddressChip: View {
 // MARK: - Conversation surfaces
 
 @MainActor private func conversationIsOutgoing(_ message: MailMessage, detail: MailDetail?, state: AppState) -> Bool {
-    // Match complete sender addresses, including authenticated send-as aliases.
-    // A customer at the same domain must still retain the incoming surface.
-    let sender = detail?.from ?? message.fromAddress ?? message.sender
-    let senders = MailAddresses.extract(sender).map { $0.lowercased() }
-    guard senders.count == 1 else { return false }
-    let identities = state.sessions.values.flatMap { [$0.email] + $0.addresses }
-        + [state.email(for: message.accountID)]
-    let own = Set(identities.flatMap { MailAddresses.extract($0) }.map { $0.lowercased() })
-    return own.contains(senders[0])
+    MailSentStatus.isOutgoing(message, detail: detail, state: state)
 }
 
 private struct ConversationCardSurface: ViewModifier {
@@ -1441,7 +1435,9 @@ struct ThreadMessageCard: View {
                 VStack(alignment: .leading, spacing: 10) {
                     MailSentStatusBanner(state: state, message: member)
                     if let detail {
-                        MailSourceIPBadge(source: detail.sourceIP)
+                        if !conversationIsOutgoing(member, detail: detail, state: state) {
+                            MailSourceIPBadge(source: detail.sourceIP)
+                        }
                         if !detail.visibleAttachments.isEmpty {
                             MailAttachmentSection(files: detail.visibleAttachments, message: member, state: state)
                                 .id(member.key)

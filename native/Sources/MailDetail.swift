@@ -554,6 +554,8 @@ enum MailHTML {
     }
 
     static func plainText(_ html:String) -> String {
+        // Image bytes carry no text; parsing them dominates the cost on quoted replies.
+        let html = MailDataImageTokens.extract(html).html
         let fragment=parsed(html)?.rootElement().map{clean($0,inline:[],images:false)} ?? escape(html)
         let breaks = fragment.replacingOccurrences(of:"<(br|/p|/div|/tr)[^>]*>",with:"\n",options:[.regularExpression,.caseInsensitive])
         guard let document = parsed(breaks) else { return breaks.replacingOccurrences(of:"<[^>]*>",with:"",options:.regularExpression) }
@@ -563,6 +565,7 @@ enum MailHTML {
     /// Strips editor signature (data-ml-signature) and quote history (data-ml-quote) elements,
     /// returning only the user-authored plain text (trimmed).
     static func authoredPlainText(from html: String) -> String {
+        let html = MailDataImageTokens.extract(html).html
         if let doc = try? XMLDocument(data: Data(("<root>" + html + "</root>").utf8),
                                       options: [.documentTidyHTML, .nodeLoadExternalEntitiesNever]),
            let root = doc.rootElement() {

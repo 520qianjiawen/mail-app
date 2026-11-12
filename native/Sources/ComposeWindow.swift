@@ -57,7 +57,7 @@ enum ComposeMode: String { case new, reply, replyAll, forward, edit }
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 var finished = false
                 Task { @MainActor in
-                    _ = await self.model.persistDraftFlushed()
+                    _ = await self.model.persistUnlessUntouchedFlushed()
                     if !finished {
                         finished = true
                         continuation.resume()
@@ -131,6 +131,12 @@ enum ComposeMode: String { case new, reply, replyAll, forward, edit }
     @Published var syncing = false { didSet { editor.setEditingEnabled(!sending && !syncing) } }
     @Published private(set) var preparingReply = false
     var busy: Bool { sending || syncing }
+    /// A reply/forward created by a click (not reopened from a saved draft) and
+    /// its auto-filled fields, so an untouched one is dropped instead of saved.
+    private var freshFromSource = false
+    private var initialFields: [String] = []
+    private var initialAttachmentCount = 0
+    private var discardedAsUntouched = false
     @Published var signatureOptions: [MailSignature] = []
     @Published var showSchedulePicker = false
     @Published var showTemplates = false
@@ -197,6 +203,10 @@ enum ComposeMode: String { case new, reply, replyAll, forward, edit }
         priority = [1, 3, 5].contains(draft.priority ?? 3) ? (draft.priority ?? 3) : 3
         attachments = state.draftStore.files(draft)
         super.init()
+        freshFromSource = draft.htmlBody == nil && draft.rtf == nil && draft.source != nil &&
+            [ComposeMode.reply, .replyAll, .forward].contains(ComposeMode(rawValue: draft.mode) ?? .new)
+        initialFields = [to, cc, bcc, subject]
+        initialAttachmentCount = attachments.count
         editor.onPasteError = { [weak self] message in self?.status = message }
         editor.onReplyPreparationChange = { [weak self] in self?.preparingReply = $0 }
         let restored = draft.htmlBody != nil && draft.htmlSignature != nil
@@ -409,6 +419,37 @@ enum ComposeMode: String { case new, reply, replyAll, forward, edit }
     @discardableResult func persistDraftFlushed() async -> Bool {
         guard draft.state != "sent" else { return true }
         let snapshot = await editor.flush()
+        return persist(snapshot)
+    }
+
+    /// Closing a reply/forward or moving to another message: keep it only if the
+    /// user actually wrote something or changed its fields.
+    func persistUnlessUntouched() {
+        Task { @MainActor in _ = await persistUnlessUntouchedFlushed() }
+    }
+
+    @discardableResult func persistUnlessUntouchedFlushed() async -> Bool {
+        guard draft.state != "sent" else { return true }
+        let snapshot = await editor.flush()
+        if isUntouched(snapshot) {
+            discardedAsUntouched = true
+            NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(saveNow), object: nil)
+            try? state.draftStore.remove(draft.id)
+            state.draftsVersion += 1
+            return true
+        }
+        return persist(snapshot)
+    }
+
+    private func isUntouched(_ snapshot: WebHTMLSnapshot) -> Bool {
+        freshFromSource && draft.state == "editing" && editor.failure == nil && !draft.cloudUncertain &&
+            draft.queuedItemID == nil && draft.cloudID == nil &&
+            [to, cc, bcc, subject] == initialFields && attachments.count == initialAttachmentCount &&
+            MailHTML.authoredPlainText(from: snapshot.html).isEmpty
+    }
+
+    private func persist(_ snapshot: WebHTMLSnapshot) -> Bool {
+        guard !discardedAsUntouched else { return true }
         guard editor.failure == nil, draft.state != "sent" else {
             persistFallbackDraft()
             return draft.state == "sent"
@@ -448,7 +489,7 @@ enum ComposeMode: String { case new, reply, replyAll, forward, edit }
     }
 
     func persistFallbackDraft() {
-        guard draft.state != "sent" else { return }
+        guard draft.state != "sent", !discardedAsUntouched else { return }
         draft.to = to; draft.cc = cc; draft.bcc = bcc; draft.subject = subject
         draft.receipt = receipt; draft.priority = priority; draft.trackingEnabled = trackingEnabled
         if !editor.canonicalHTML.isEmpty {
