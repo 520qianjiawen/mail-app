@@ -682,7 +682,7 @@ enum MailBilingualTranslator {
         var translatedList = batchResult.segments
         let translatedSubject = includeSubject ? translatedList.removeFirst() : nil
 
-        let bilingualHTML = injectBilingual(into: extracted.document, nodes: extracted.nodes, translations: translatedList)
+        let bilingualHTML = injectBilingual(into: extracted.document, targets: extracted.targets, translations: translatedList)
         let translatedPlain = translatedList.filter { !$0.isEmpty }.joined(separator: "\n\n")
 
         return MailTranslatedEmail(
@@ -693,52 +693,127 @@ enum MailBilingualTranslator {
         )
     }
 
+    private enum Target {
+        case element(XMLElement, originalText: String)
+        case run(parent: XMLElement, insertAfter: XMLNode, trailingBR: XMLElement?, originalText: String)
+    }
+
     private struct ExtractedBlocks {
         let document: XMLDocument?
-        let nodes: [XMLElement]
+        let targets: [Target]
         let segments: [String]
     }
 
     private static func extractBlocks(from html: String) -> ExtractedBlocks {
         guard let doc = MailHTML.parsed(html), let root = doc.rootElement() else {
-            return ExtractedBlocks(document: nil, nodes: [], segments: [])
+            return ExtractedBlocks(document: nil, targets: [], segments: [])
         }
-        var targetNodes: [XMLElement] = []
+        var targets: [Target] = []
         var segments: [String] = []
 
-        func hasBlockChild(_ element: XMLElement) -> Bool {
+        func isContainerTag(_ tag: String) -> Bool {
+            blockTags.contains(tag) || tag == "table" || tag == "ul" || tag == "ol" || tag == "tbody" || tag == "thead" || tag == "tfoot" || tag == "tr"
+        }
+
+        func hasBlockDescendant(_ element: XMLElement) -> Bool {
             for child in element.children ?? [] {
                 guard let childElem = child as? XMLElement else { continue }
                 let tag = (childElem.name ?? "").lowercased()
-                if blockTags.contains(tag) || tag == "table" || tag == "ul" || tag == "ol" {
-                    return true
-                }
-                if hasBlockChild(childElem) { return true }
+                if isContainerTag(tag) { return true }
+                if hasBlockDescendant(childElem) { return true }
             }
             return false
+        }
+
+        func hasBRDescendant(_ element: XMLElement) -> Bool {
+            for child in element.children ?? [] {
+                guard let childElem = child as? XMLElement else { continue }
+                let tag = (childElem.name ?? "").lowercased()
+                if tag == "br" { return true }
+                if !skipTags.contains(tag) && hasBRDescendant(childElem) { return true }
+            }
+            return false
+        }
+
+        func normalizedText(_ nodes: [XMLNode]) -> String {
+            nodes.compactMap { $0.stringValue }
+                .joined()
+                .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        func walkChildrenAndRuns(of container: XMLElement) {
+            var currentRun: [XMLNode] = []
+
+            func flushRun(trailingBR: XMLElement?) {
+                guard let lastNode = currentRun.last else { return }
+                let text = normalizedText(currentRun)
+                if isTranslatable(text) {
+                    targets.append(.run(parent: container, insertAfter: lastNode, trailingBR: trailingBR, originalText: text))
+                    segments.append(text)
+                }
+                currentRun.removeAll(keepingCapacity: true)
+            }
+
+            for child in container.children ?? [] {
+                if let childElem = child as? XMLElement {
+                    let tag = (childElem.name ?? "").lowercased()
+                    if skipTags.contains(tag) { continue }
+                    if tag == "br" {
+                        flushRun(trailingBR: childElem)
+                        continue
+                    }
+                    if isContainerTag(tag) {
+                        flushRun(trailingBR: nil)
+                        walk(childElem)
+                        continue
+                    }
+                    if hasBRDescendant(childElem) || hasBlockDescendant(childElem) {
+                        flushRun(trailingBR: nil)
+                        walkChildrenAndRuns(of: childElem)
+                        continue
+                    }
+                    currentRun.append(childElem)
+                } else if child.kind == .text {
+                    currentRun.append(child)
+                }
+            }
+            flushRun(trailingBR: nil)
         }
 
         func walk(_ node: XMLNode) {
             guard let elem = node as? XMLElement else { return }
             let tag = (elem.name ?? "").lowercased()
             if skipTags.contains(tag) { return }
-            if blockTags.contains(tag) && !hasBlockChild(elem) {
+            if blockTags.contains(tag) && !hasBlockDescendant(elem) {
+                if hasBRDescendant(elem) {
+                    walkChildrenAndRuns(of: elem)
+                    return
+                }
                 let text = (elem.stringValue ?? "")
                     .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 if isTranslatable(text) {
-                    targetNodes.append(elem)
+                    targets.append(.element(elem, originalText: text))
                     segments.append(text)
                     return
                 }
+            }
+            if tag == "body" || blockTags.contains(tag) {
+                walkChildrenAndRuns(of: elem)
+                return
             }
             for child in elem.children ?? [] {
                 walk(child)
             }
         }
 
-        walk(root)
-        return ExtractedBlocks(document: doc, nodes: targetNodes, segments: segments)
+        if let body = (try? doc.nodes(forXPath: "//body").first) as? XMLElement {
+            walk(body)
+        } else {
+            walk(root)
+        }
+        return ExtractedBlocks(document: doc, targets: targets, segments: segments)
     }
 
     private static func isTranslatable(_ text: String) -> Bool {
@@ -750,24 +825,52 @@ enum MailBilingualTranslator {
         return letters.count >= 2
     }
 
-    private static func injectBilingual(into document: XMLDocument?, nodes: [XMLElement], translations: [String]) -> String {
+    private static func makeTranslationSpan(_ translated: String) -> XMLElement {
+        let wrapper = XMLElement(name: "span")
+        if let attr = XMLNode.attribute(withName: "style", stringValue: "display:block;margin-top:3px;margin-bottom:4px;font-weight:normal;opacity:0.82") as? XMLNode {
+            wrapper.addAttribute(attr)
+        }
+        let lines = translated.components(separatedBy: "\n")
+        for (lineIndex, line) in lines.enumerated() {
+            if lineIndex > 0 { wrapper.addChild(XMLElement(name: "br")) }
+            wrapper.addChild(XMLNode.text(withStringValue: line) as! XMLNode)
+        }
+        return wrapper
+    }
+
+    private static func clearFixedHeightIfNeeded(_ element: XMLElement) {
+        guard let styleAttr = element.attribute(forName: "style"),
+              let raw = styleAttr.stringValue,
+              raw.range(of: #"(?:^|;)\s*height\s*:"#, options: [.regularExpression, .caseInsensitive]) != nil else { return }
+        let updated = raw + ";height:auto"
+        styleAttr.stringValue = updated
+    }
+
+    private static func injectBilingual(into document: XMLDocument?, targets: [Target], translations: [String]) -> String {
         guard let doc = document, let root = doc.rootElement() else { return "" }
-        for (index, element) in nodes.enumerated() where index < translations.count {
+        for (index, target) in targets.enumerated() where index < translations.count {
             let translated = translations[index].trimmingCharacters(in: .whitespacesAndNewlines)
             guard !translated.isEmpty else { continue }
-            let orig = (element.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if translated.caseInsensitiveCompare(orig) == .orderedSame { continue }
 
-            let wrapper = XMLElement(name: "span")
-            if let attr = XMLNode.attribute(withName: "style", stringValue: "display:block;margin-top:3px;font-weight:normal;opacity:0.86") as? XMLNode {
-                wrapper.addAttribute(attr)
+            switch target {
+            case .element(let element, let orig):
+                if translated.caseInsensitiveCompare(orig) == .orderedSame { continue }
+                clearFixedHeightIfNeeded(element)
+                element.addChild(makeTranslationSpan(translated))
+            case .run(let parent, let insertAfter, let trailingBR, let orig):
+                if translated.caseInsensitiveCompare(orig) == .orderedSame { continue }
+                clearFixedHeightIfNeeded(parent)
+                let wrapper = makeTranslationSpan(translated)
+                let insertPos = insertAfter.index + 1
+                if insertPos >= 0 && insertPos <= (parent.children?.count ?? 0) {
+                    parent.insertChild(wrapper, at: insertPos)
+                } else {
+                    parent.addChild(wrapper)
+                }
+                if let br = trailingBR {
+                    br.detach()
+                }
             }
-            let lines = translated.components(separatedBy: "\n")
-            for (lineIndex, line) in lines.enumerated() {
-                if lineIndex > 0 { wrapper.addChild(XMLElement(name: "br")) }
-                wrapper.addChild(XMLNode.text(withStringValue: line) as! XMLNode)
-            }
-            element.addChild(wrapper)
         }
         if let body = (try? doc.nodes(forXPath: "//body").first) as? XMLElement {
             return (body.children ?? []).map { $0.xmlString(options: .nodeCompactEmptyElement) }.joined()
