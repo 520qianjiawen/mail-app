@@ -224,19 +224,61 @@ struct SettingsView: View {
 
     // MARK: Notifications
 
+    @State private var notificationNotice: String?
+
     private var notifications: some View {
         VStack(alignment: .leading, spacing: 14) {
             sectionTitle("通知", detail: "通知只包含发件人、主题与摘要，不写入任何日志。")
             SettingsCard(title: "系统通知与声音") {
                 VStack(alignment: .leading, spacing: 10) {
-                    Toggle("新邮件系统通知", isOn: binding(\.notificationsEnabled))
-                    Toggle("未读计数显示在 Dock 图标", isOn: binding(\.badgeEnabled))
+                    Toggle("新邮件系统通知", isOn: Binding(
+                        get: { state.preferences.value.notificationsEnabled },
+                        set: { enabled in
+                            state.preferences.value.notificationsEnabled = enabled
+                            state.preferences.save()
+                            state.objectWillChange.send()
+                            if enabled {
+                                Task {
+                                    let ok = await state.notifier.requestAuthorization()
+                                    notificationNotice = ok ? "系统通知权限已开启" : "请在 macOS「系统设置 → 通知 → Mail Lite」中允许通知"
+                                }
+                            } else {
+                                notificationNotice = nil
+                            }
+                        }
+                    ))
+                    Toggle("未读计数显示在 Dock 图标", isOn: Binding(
+                        get: { state.preferences.value.badgeEnabled },
+                        set: { enabled in
+                            state.preferences.value.badgeEnabled = enabled
+                            state.preferences.save()
+                            state.updateBadge()
+                            state.objectWillChange.send()
+                        }
+                    ))
                     Toggle("通知播放声音", isOn: binding(\.playSound))
                     if state.preferences.value.notificationsEnabled {
-                        Button("请求系统通知权限") {
-                            Task { _ = await state.notifier.requestAuthorization() }
+                        HStack(spacing: 8) {
+                            Button("请求系统通知权限") {
+                                Task {
+                                    let ok = await state.notifier.requestAuthorization()
+                                    notificationNotice = ok ? "系统通知权限已开启" : "请在 macOS「系统设置 → 通知 → Mail Lite」中允许通知"
+                                }
+                            }
+                            .buttonStyle(GhostButtonStyle())
+                            Button("发送测试通知") {
+                                Task {
+                                    let ok = await state.notifier.sendTestNotification(sound: state.preferences.value.playSound)
+                                    notificationNotice = ok ? "已发送测试通知" : "系统未授权通知，请在「系统设置 → 通知 → Mail Lite」中开启"
+                                }
+                            }
+                            .buttonStyle(GhostButtonStyle(tint: Palette.accent))
                         }
-                        .buttonStyle(GhostButtonStyle())
+                    }
+                    if let notificationNotice {
+                        Text(notificationNotice)
+                            .font(.system(size: 11))
+                            .foregroundStyle(Palette.secondaryText)
                     }
                 }
             }

@@ -72,7 +72,8 @@ import UserNotifications
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
         let reminder = notification.request.content.userInfo[MailReminderPolicy.userInfoKey] != nil
-        completionHandler(reminder ? [.banner, .sound] : [])
+        let isTest = notification.request.identifier.hasPrefix("mail-test-")
+        completionHandler((reminder || isTest) ? [.banner, .sound] : [])
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {

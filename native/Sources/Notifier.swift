@@ -16,25 +16,56 @@ import UserNotifications
         } catch { return false }
     }
 
+    func checkAuthorization() async -> Bool {
+        guard available else { return false }
+        let settings = await UNUserNotificationCenter.current().notificationSettings()
+        switch settings.authorizationStatus {
+        case .authorized, .provisional:
+            authorized = true
+            return true
+        case .notDetermined:
+            return await requestAuthorization()
+        default:
+            authorized = false
+            return false
+        }
+    }
+
     func notifyNewMessages(_ messages: [MailMessage], accounts: [MailAccount], sound: Bool) {
-        guard available, authorized, !messages.isEmpty else { return }
-        let center = UNUserNotificationCenter.current()
+        guard available, !messages.isEmpty else { return }
         let names = Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0.name) })
-        for message in messages.prefix(3) {
-            let content = UNMutableNotificationContent()
-            content.title = message.sender.isEmpty ? (names[message.accountID] ?? "新邮件") : message.sender
-            content.subtitle = message.subject
-            content.body = message.preview.isEmpty ? (names[message.accountID] ?? "") : message.preview
-            if sound { content.sound = .default }
-            let request = UNNotificationRequest(identifier: "mail-\(message.key)", content: content, trigger: nil)
-            center.add(request, withCompletionHandler: nil)
+        let items = Array(messages)
+        Task { @MainActor [weak self] in
+            guard let self, await self.checkAuthorization() else { return }
+            let center = UNUserNotificationCenter.current()
+            for message in items.prefix(3) {
+                let content = UNMutableNotificationContent()
+                content.title = message.sender.isEmpty ? (names[message.accountID] ?? "新邮件") : message.sender
+                content.subtitle = message.subject
+                content.body = message.preview.isEmpty ? (names[message.accountID] ?? "") : message.preview
+                if sound { content.sound = .default }
+                let request = UNNotificationRequest(identifier: "mail-\(message.key)", content: content, trigger: nil)
+                try? await center.add(request)
+            }
+            if items.count > 3 {
+                let content = UNMutableNotificationContent()
+                content.title = "还有 \(items.count - 3) 封新邮件"
+                content.body = "打开 Mail Lite 查看所有收件箱"
+                let request = UNNotificationRequest(identifier: "mail-more-\(UUID().uuidString)", content: content, trigger: nil)
+                try? await center.add(request)
+            }
         }
-        if messages.count > 3 {
-            let content = UNMutableNotificationContent()
-            content.title = "还有 \(messages.count - 3) 封新邮件"
-            content.body = "打开 Mail Lite 查看所有收件箱"
-            center.add(UNNotificationRequest(identifier: "mail-more-\(UUID().uuidString)", content: content, trigger: nil))
-        }
+    }
+
+    func sendTestNotification(sound: Bool) async -> Bool {
+        guard await checkAuthorization() else { return false }
+        let content = UNMutableNotificationContent()
+        content.title = "Mail Lite 通知已就绪"
+        content.body = "收到新邮件时将在此显示提醒。"
+        if sound { content.sound = .default }
+        let request = UNNotificationRequest(identifier: "mail-test-\(UUID().uuidString)", content: content, trigger: nil)
+        try? await UNUserNotificationCenter.current().add(request)
+        return true
     }
 
     func setBadge(_ count: Int, enabled: Bool) {

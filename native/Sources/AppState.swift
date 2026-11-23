@@ -361,6 +361,7 @@ enum ListFilter: Int, CaseIterable, Identifiable {
                     guard let inbox = context.inbox else { throw MailFailure.folder }
                     let head = try await api.messages(context: context, folder: inbox, store: webSession.store,
                                                        browser: webSession.webView)
+                    let headUnread = head.messages.filter { $0.unread }.count
                     if inbox.unread == nil, try ZohoOAuthKeychain.refreshToken(for: context.email) != nil {
                         let unread = try await api.messages(context: context, folder: inbox, store: webSession.store,
                                                             browser: webSession.webView, filter: ListFilter.unread.rawValue)
@@ -368,6 +369,10 @@ enum ListFilter: Int, CaseIterable, Identifiable {
                         if !unread.more, let index = context.folders.firstIndex(where: { $0.id == inbox.id }) {
                             context.folders[index].unread = unread.messages.filter { $0.unread }.count
                         }
+                    }
+                    if headUnread > 0, let index = context.folders.firstIndex(where: { $0.id == inbox.id }),
+                       (context.folders[index].unread ?? 0) < headUnread {
+                        context.folders[index].unread = headUnread
                     }
                     snapshot = MailSyncSnapshot(context: context, head: head)
                 }
@@ -597,6 +602,17 @@ enum ListFilter: Int, CaseIterable, Identifiable {
                    let index = updated.folders.firstIndex(where: { $0.id == inbox.id }) {
                     updated.folders[index].unread = Set(page.messages.filter { $0.unread }.map(\.key)).count
                     adopt(updated, account: account, observationSerial: fence.observationSerial)
+                } else if !fixture, !more, requestFilter == .all,
+                          [.all, .folder].contains(requestScope.kind),
+                          let current = sessions[account.id], let inbox = current.inbox,
+                          query.identifier == inbox.id, page.folderID == inbox.id {
+                    let pageUnread = Set(page.messages.filter { $0.unread }.map(\.key)).count
+                    if pageUnread > (inbox.unread ?? 0),
+                       var updated = sessions[account.id],
+                       let index = updated.folders.firstIndex(where: { $0.id == inbox.id }) {
+                        updated.folders[index].unread = pageUnread
+                        adopt(updated, account: account, observationSerial: fence.observationSerial)
+                    }
                 }
                 accountErrors[account.id] = nil
                 if !fixture, labelsByAccount[account.id] == nil { await loadLabels(account) }
