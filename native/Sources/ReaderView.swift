@@ -946,9 +946,9 @@ struct ReaderPane: View {
         translationError = nil
         let source = translationSource
         let target = translationTarget
-        let engines = state.preferences.value.translationEngines.compactMap(MailTranslationEngine.init(rawValue:))
-        let engineOrder = engines.isEmpty ? [.bing, .google] : engines
-        let cacheKey = "\(detail.message.key)|\(source.rawValue)|\(target.rawValue)|\(engineOrder.map(\.rawValue).joined(separator: ","))"
+        let selectedEngine = state.preferences.value.translationEngines.compactMap(MailTranslationEngine.init(rawValue:)).first ?? .bing
+        let engineOrder = [selectedEngine]
+        let cacheKey = "\(detail.message.key)|\(source.rawValue)|\(target.rawValue)|\(selectedEngine.rawValue)"
         let messageKey = detail.message.key
         isTranslating = true
 

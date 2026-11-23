@@ -905,11 +905,14 @@ struct MailTranslationBar: View {
 
                 Menu {
                     ForEach(MailTranslationEngine.allCases) { engine in
-                        let enabled = state.preferences.value.translationEngines.contains(engine.rawValue)
                         Button {
-                            toggleEngine(engine)
+                            selectEngine(engine)
                         } label: {
-                            Label("\(engine.title)（\(engine.badge)）", systemImage: enabled ? "checkmark.square.fill" : "square")
+                            if selectedEngine == engine {
+                                Label("\(engine.title)（\(engine.badge)）", systemImage: "checkmark")
+                            } else {
+                                Text("\(engine.title)（\(engine.badge)）")
+                            }
                         }
                     }
                     Divider()
@@ -918,7 +921,7 @@ struct MailTranslationBar: View {
                     }
                 } label: {
                     HStack(spacing: 4) {
-                        Text(usedEngine?.title ?? activeEngineLabel)
+                        Text(selectedEngine.title)
                             .font(.system(size: 10.5))
                         Image(systemName: "chevron.down")
                             .font(.system(size: 8))
@@ -928,7 +931,7 @@ struct MailTranslationBar: View {
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
-                .help("选择或切换翻译引擎（支持多引擎自动回退）")
+                .help("选择翻译模型（单选）")
             }
 
             if let error, !error.isEmpty {
@@ -955,19 +958,12 @@ struct MailTranslationBar: View {
         )
     }
 
-    private var activeEngineLabel: String {
-        let first = state.preferences.value.translationEngines.compactMap(MailTranslationEngine.init(rawValue:)).first ?? .bing
-        return first.title
+    private var selectedEngine: MailTranslationEngine {
+        state.preferences.value.translationEngines.compactMap(MailTranslationEngine.init(rawValue:)).first ?? .bing
     }
 
-    private func toggleEngine(_ engine: MailTranslationEngine) {
-        var list = state.preferences.value.translationEngines
-        if let idx = list.firstIndex(of: engine.rawValue) {
-            if list.count > 1 { list.remove(at: idx) }
-        } else {
-            list.insert(engine.rawValue, at: 0)
-        }
-        state.preferences.value.translationEngines = list
+    private func selectEngine(_ engine: MailTranslationEngine) {
+        state.preferences.value.translationEngines = [engine.rawValue]
         state.preferences.save()
         state.objectWillChange.send()
     }
@@ -983,8 +979,8 @@ struct MailTranslationSettingsCard: View {
 
     var body: some View {
         SettingsCard(
-            title: "邮件翻译服务（多模型自动回退）",
-            detail: "阅读邮件时可一键开启沉浸式双语对照翻译。Bing / Google 免配置即用，智谱 GLM-4-Flash 与 DeepL 填入 API Key 后自动生效，密钥安全存于 macOS 钥匙串。"
+            title: "邮件翻译模型（单选）",
+            detail: "选择阅读邮件时使用的翻译模型。Bing / Google 免配置即用，智谱 GLM-4-Flash 与 DeepL 填入 API Key 后即可选用，密钥安全存于 macOS 钥匙串。"
         ) {
             VStack(alignment: .leading, spacing: 12) {
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
@@ -1039,20 +1035,15 @@ struct MailTranslationSettingsCard: View {
     }
 
     private func engineTile(_ engine: MailTranslationEngine) -> some View {
-        let enabled = state.preferences.value.translationEngines.contains(engine.rawValue)
+        let selected = (state.preferences.value.translationEngines.compactMap(MailTranslationEngine.init(rawValue:)).first ?? .bing) == engine
+        let enabled = selected
         return Button {
-            var list = state.preferences.value.translationEngines
-            if let idx = list.firstIndex(of: engine.rawValue) {
-                if list.count > 1 { list.remove(at: idx) }
-            } else {
-                list.append(engine.rawValue)
-            }
-            state.preferences.value.translationEngines = list
+            state.preferences.value.translationEngines = [engine.rawValue]
             state.preferences.save()
             state.objectWillChange.send()
         } label: {
             HStack(spacing: 8) {
-                Image(systemName: enabled ? "checkmark.square.fill" : "square")
+                Image(systemName: selected ? "largecircle.fill.circle" : "circle")
                     .font(.system(size: 14))
                     .foregroundStyle(enabled ? Palette.accent : Palette.tertiaryText)
                 Text(engine.title)

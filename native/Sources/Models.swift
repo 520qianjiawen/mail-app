@@ -186,7 +186,7 @@ struct NativePreferences: Codable {
     var autoBccMyself: Bool = false
     var defaultBccAddress: String = ""
     var defaultBccByAccount: [String:String] = [:]
-    var translationEngines: [String] = ["bing", "google"]
+    var translationEngines: [String] = ["bing"]
     var translationTargetLang: String = "zh"
 
     init() {}
@@ -224,7 +224,7 @@ struct NativePreferences: Codable {
         autoBccMyself = try c.decodeIfPresent(Bool.self, forKey: .autoBccMyself) ?? false
         defaultBccAddress = try c.decodeIfPresent(String.self, forKey: .defaultBccAddress) ?? ""
         defaultBccByAccount = (try? c.decodeIfPresent([String:String].self, forKey: .defaultBccByAccount)) ?? [:]
-        translationEngines = (try? c.decodeIfPresent([String].self, forKey: .translationEngines)) ?? ["bing", "google"]
+        translationEngines = (try? c.decodeIfPresent([String].self, forKey: .translationEngines)) ?? ["bing"]
         translationTargetLang = (try? c.decodeIfPresent(String.self, forKey: .translationTargetLang)) ?? "zh"
     }
 }
