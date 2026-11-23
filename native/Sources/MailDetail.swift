@@ -363,11 +363,184 @@ enum MailHTML {
         return value
     }
     static func escape(_ text:String) -> String { text.replacingOccurrences(of:"&",with:"&amp;").replacingOccurrences(of:"<",with:"&lt;").replacingOccurrences(of:">",with:"&gt;").replacingOccurrences(of:"\"",with:"&quot;").replacingOccurrences(of:"'",with:"&#39;") }
+    private static let allowedCSSProperties: Set<String> = [
+        "color","background-color","background-image","background",
+        "font","font-size","font-family","font-weight","font-style","font-variant",
+        "text-decoration","text-align","line-height","letter-spacing","white-space",
+        "margin","margin-left","margin-right","margin-top","margin-bottom",
+        "padding","padding-left","padding-right","padding-top","padding-bottom",
+        "border","border-color","border-width","border-style","border-collapse","border-radius",
+        "border-top","border-right","border-bottom","border-left",
+        "border-top-color","border-right-color","border-bottom-color","border-left-color",
+        "border-top-width","border-right-width","border-bottom-width","border-left-width",
+        "border-top-style","border-right-style","border-bottom-style","border-left-style",
+        "vertical-align","width","max-width","min-width","height","min-height","max-height",
+        "display","overflow","overflow-x","overflow-y","visibility","opacity","box-sizing",
+        "list-style","list-style-type","table-layout"
+    ]
+
+    private static func pixelLength(_ raw: String) -> Double? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            .replacingOccurrences(of: "!important", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasSuffix("px"), let n = Double(trimmed.dropLast(2).trimmingCharacters(in: .whitespaces)) {
+            return n
+        }
+        return Double(trimmed)
+    }
+
+    private static func sanitizeDeclarations(
+        _ value: String,
+        tag: String? = nil,
+        inline: [MailAttachment] = [],
+        images: Bool = false,
+        dark: Bool = false
+    ) -> String {
+        value.split(separator: ";").compactMap { item -> String? in
+            let pieces = item.split(separator: ":", maxSplits: 1)
+            guard pieces.count == 2 else { return nil }
+            let property = pieces[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let raw = pieces[1].trimmingCharacters(in: .whitespacesAndNewlines)
+            if property == "background-image" {
+                if raw.lowercased().contains("gradient(") && SignatureHTML.safeCSSValue(raw) {
+                    return "background-image:" + raw
+                }
+                if let urlStr = MailInlineImageReference.extractURLFromStyle(raw),
+                   let file = MailInlineImageReference.attachment(for: urlStr, inline: inline) {
+                    return "background-image:url(mail-inline://message/\(file.id))"
+                } else if images, let urlStr = MailInlineImageReference.extractURLFromStyle(raw),
+                          let safeURL = safeCSSBackgroundURL(urlStr) {
+                    return "background-image:url('\(safeURL)')"
+                }
+                return nil
+            }
+            if property == "background" {
+                if raw.lowercased().contains("gradient(") && SignatureHTML.safeCSSValue(raw) {
+                    return "background:" + raw
+                }
+                if raw.range(of: "url\\s*\\(", options: [.regularExpression, .caseInsensitive]) != nil {
+                    if let urlStr = MailInlineImageReference.extractURLFromStyle(raw),
+                       let file = MailInlineImageReference.attachment(for: urlStr, inline: inline) {
+                        return "background-image:url(mail-inline://message/\(file.id))"
+                    } else if images, let urlStr = MailInlineImageReference.extractURLFromStyle(raw),
+                              let safeURL = safeCSSBackgroundURL(urlStr) {
+                        return "background-image:url('\(safeURL)')"
+                    }
+                    return nil
+                }
+                guard raw.range(of: "url|expression|@|\\\\|[<>]", options: [.regularExpression, .caseInsensitive]) == nil else { return nil }
+                guard dark else { return "background-color:" + raw }
+                return "background-color:" + (mapDarkBackground(raw) ?? raw)
+            }
+            guard allowedCSSProperties.contains(property),
+                  raw.range(of: "url|expression|@|\\\\|[<>]", options: [.regularExpression, .caseInsensitive]) == nil else { return nil }
+            if property == "font", !SignatureHTML.safeCSSValue(raw) { return nil }
+            if property == "min-width", let px = pixelLength(raw), px > 280 {
+                return "min-width:0"
+            }
+            if property == "width", let px = pixelLength(raw), px > 320,
+               tag == nil || ["table", "td", "th", "div", "p", "center"].contains(tag!) {
+                return "width:100%;max-width:\(Int(px.rounded()))px"
+            }
+            guard dark else { return property + ":" + raw }
+            switch property {
+            case "color":
+                return "color:" + (mapDarkForeground(raw) ?? raw)
+            case "background-color":
+                return "background-color:" + (mapDarkBackground(raw) ?? raw)
+            case "border-color", "border-top-color", "border-right-color", "border-bottom-color", "border-left-color":
+                return property + ":" + (mapDarkBorder(raw) ?? raw)
+            case "border", "border-top", "border-right", "border-bottom", "border-left":
+                return property + ":" + mapDarkShorthand(raw)
+            default:
+                return property + ":" + raw
+            }
+        }.joined(separator: ";")
+    }
+
+    private static func extractSanitizedStyles(from html: String, inline: [MailAttachment], images: Bool, dark: Bool) -> String {
+        guard let styleRegex = try? NSRegularExpression(pattern: #"<style\b[^>]*>([\s\S]*?)</style>"#, options: [.caseInsensitive]) else {
+            return ""
+        }
+        let nsHTML = html as NSString
+        let matches = styleRegex.matches(in: html, range: NSRange(location: 0, length: nsHTML.length))
+        guard !matches.isEmpty else { return "" }
+
+        var output: [String] = []
+        let selectorAllowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.#, >+~:*[]=\"'")
+
+        for match in matches {
+            let rawCSS = nsHTML.substring(with: match.range(at: 1))
+            var css = rawCSS.replacingOccurrences(of: #"/\*[\s\S]*?\*/"#, with: "", options: .regularExpression)
+            css = css.replacingOccurrences(of: #"@(?:import|charset|namespace)\b[^;]*;"#, with: "", options: [.regularExpression, .caseInsensitive])
+
+            var index = css.startIndex
+            while index < css.endIndex {
+                while index < css.endIndex && css[index].isWhitespace { index = css.index(after: index) }
+                guard index < css.endIndex else { break }
+
+                if css[index] == "@" {
+                    var depth = 0
+                    var enteredBlock = false
+                    while index < css.endIndex {
+                        let ch = css[index]
+                        index = css.index(after: index)
+                        if ch == "{" { depth += 1; enteredBlock = true }
+                        else if ch == "}" {
+                            depth -= 1
+                            if enteredBlock && depth <= 0 { break }
+                        } else if ch == ";" && !enteredBlock {
+                            break
+                        }
+                    }
+                    continue
+                }
+
+                guard let openBrace = css[index...].firstIndex(of: "{") else { break }
+                let rawSelector = String(css[index..<openBrace]).trimmingCharacters(in: .whitespacesAndNewlines)
+                var cursor = css.index(after: openBrace)
+                var depth = 1
+                while cursor < css.endIndex && depth > 0 {
+                    if css[cursor] == "{" { depth += 1 }
+                    else if css[cursor] == "}" { depth -= 1 }
+                    if depth > 0 { cursor = css.index(after: cursor) }
+                }
+                guard depth == 0 else { break }
+                let rawBody = String(css[css.index(after: openBrace)..<cursor])
+                index = css.index(after: cursor)
+
+                guard !rawSelector.isEmpty, rawSelector.count <= 300,
+                      rawSelector.unicodeScalars.allSatisfy({ selectorAllowed.contains($0) }) else { continue }
+
+                let sanitizedBody = sanitizeDeclarations(rawBody, tag: nil, inline: inline, images: images, dark: dark)
+                guard !sanitizedBody.isEmpty else { continue }
+
+                let scopedSelectors = rawSelector.split(separator: ",").compactMap { part -> String? in
+                    let sel = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !sel.isEmpty else { return nil }
+                    let lower = sel.lowercased()
+                    if lower == "html" || lower == "body" || lower == ":root" {
+                        return "#mail-lite-content"
+                    }
+                    if lower.hasPrefix("body ") || lower.hasPrefix("html ") {
+                        let rest = sel.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                        return rest.isEmpty ? "#mail-lite-content" : "#mail-lite-content \(rest)"
+                    }
+                    return "#mail-lite-content \(sel)"
+                }
+                guard !scopedSelectors.isEmpty else { continue }
+                output.append("\(scopedSelectors.joined(separator: ",")){\(sanitizedBody)}")
+            }
+        }
+        return output.joined()
+    }
+
     static func document(_ html:String, inline:[MailAttachment] = [], images:Bool = false, dark:Bool = false, paper:Bool = false, sessionImages:[String:String] = [:]) -> String {
         let fragment:String
         if let document = parsed(html), let root = document.rootElement() {
             fragment = clean(root,inline:inline,images:images,dark:dark,sessionImages:sessionImages)
         } else { fragment = "<pre>\(escape(html.replacingOccurrences(of:"<[^>]*>",with:"",options:.regularExpression)))</pre>" }
+        let authorCSS = extractSanitizedStyles(from: html, inline: inline, images: images, dark: dark)
         let imageSources = images ? "data: mail-inline: https:" : "data: mail-inline:"
         let quoteLineColor = dark && !paper ? "#44474f" : "#dfe1e6"
         let palette = paper
@@ -376,7 +549,7 @@ enum MailHTML {
             ? ":root{color-scheme:dark}body{color:#e6e7ea;background:transparent}blockquote{border-left:2px solid #5a5d66;color:#a9adb7}a{color:#7aa2ff}"
             : ":root{color-scheme:light}body{color:#1c1d21;background:transparent}blockquote{border-left:2px solid #dfe1e6;color:#5f6368}a{color:#3556d8}"
         return """
-        <!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; img-src \(imageSources); style-src 'unsafe-inline'"><meta name="viewport" content="width=device-width, initial-scale=1"><style>\(palette)*,*::before,*::after{box-sizing:border-box}html,body{overflow:hidden !important;overflow-x:hidden !important;overflow-y:hidden !important;height:auto !important;min-height:0 !important;margin:0;padding:0;font:15px -apple-system,BlinkMacSystemFont,sans-serif;line-height:1.45;overflow-wrap:anywhere}#mail-lite-content{display:flow-root;box-sizing:border-box;width:100%;height:auto;min-height:0;margin:0;padding:2px 0 8px}::-webkit-scrollbar{display:none !important;width:0px !important;height:0px !important;background:transparent !important}img{max-width:100% !important;border-radius:4px;display:inline-block;vertical-align:middle}img[width]{height:auto}table{font:inherit;max-width:100% !important;table-layout:auto;word-wrap:break-word;overflow-wrap:anywhere;border-collapse:collapse}td,th{word-break:break-word;overflow-wrap:anywhere;vertical-align:top;max-width:100% !important}div,p{word-wrap:break-word;overflow-wrap:anywhere;max-width:100% !important}p{margin:0 0 0.45em}a{overflow-wrap:break-all;word-break:break-word;text-underline-offset:2px}pre{white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;background:rgba(128,128,128,0.08);padding:8px 12px;border-radius:6px}code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;background:rgba(128,128,128,0.08);padding:1px 4px;border-radius:3px}blockquote{margin:8px 0;padding:4px 0 4px 12px;border-radius:0}[data-mail-quote-separator="true"]{border-top:1px solid \(quoteLineColor) !important;margin-top:20px !important;padding-top:16px !important}</style></head><body><div id="mail-lite-content">\(fragment)</div></body></html>
+        <!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; img-src \(imageSources); style-src 'unsafe-inline'"><meta name="viewport" content="width=device-width, initial-scale=1"><style>\(palette)*,*::before,*::after{box-sizing:border-box}html,body{overflow:hidden !important;overflow-x:hidden !important;overflow-y:hidden !important;height:auto !important;min-height:0 !important;margin:0;padding:0;font:15px -apple-system,BlinkMacSystemFont,sans-serif;line-height:1.45;overflow-wrap:anywhere}#mail-lite-content{display:flow-root;box-sizing:border-box;width:100%;height:auto;min-height:0;margin:0;padding:2px 0 8px}::-webkit-scrollbar{display:none !important;width:0px !important;height:0px !important;background:transparent !important}img{max-width:100% !important;border-radius:4px;display:inline-block;vertical-align:middle}img[width]{height:auto}table{font:inherit;table-layout:auto;word-wrap:break-word;overflow-wrap:anywhere;border-collapse:collapse}td,th{word-break:break-word;overflow-wrap:anywhere;vertical-align:top}div,p{word-wrap:break-word;overflow-wrap:anywhere}p{margin:0 0 0.45em}a{overflow-wrap:break-all;word-break:break-word;text-underline-offset:2px}pre{white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;background:rgba(128,128,128,0.08);padding:8px 12px;border-radius:6px}code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;background:rgba(128,128,128,0.08);padding:1px 4px;border-radius:3px}blockquote{margin:8px 0;padding:4px 0 4px 12px;border-radius:0}\(authorCSS)#mail-lite-content table,#mail-lite-content tbody,#mail-lite-content tr,#mail-lite-content td,#mail-lite-content th,#mail-lite-content div,#mail-lite-content p{max-width:100% !important;min-width:0 !important}[data-mail-quote-separator="true"]{border-top:1px solid \(quoteLineColor) !important;margin-top:20px !important;padding-top:16px !important}</style></head><body><div id="mail-lite-content">\(fragment)</div></body></html>
         """
     }
     static func clean(_ node:XMLNode, inline:[MailAttachment], images:Bool, dark:Bool = false, sessionImages:[String:String] = [:]) -> String {
@@ -388,9 +561,24 @@ enum MailHTML {
         let allowed:Set<String> = ["div","span","p","br","hr","b","strong","i","em","u","s","del","blockquote","pre","code","ul","ol","li","table","tbody","thead","tfoot","tr","td","th","h1","h2","h3","h4","h5","h6","a","img","font","center","sub","sup","v:imagedata","imagedata"]
         guard allowed.contains(tag) else { return children }
         var attributes = MailQuoteSeparator.shouldDecorate(element) ? " data-mail-quote-separator=\"true\"" : ""
+        var extraStyleDeclarations: [String] = []
+        var existingStyleDeclarations = ""
+        let safeIdentChars = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_- ")
+
         for attribute in element.attributes ?? [] {
             let name = (attribute.name ?? "").lowercased(), value = attribute.stringValue ?? ""
-            if ["title","alt","colspan","rowspan","width","height","align","valign","bgcolor"].contains(name), value.count <= 500 {
+            if name == "class", value.count <= 300 {
+                let cleaned = String(value.unicodeScalars.filter { safeIdentChars.contains($0) }).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty { attributes += " class=\"\(escape(cleaned))\"" }
+            } else if name == "id", value.count <= 120 {
+                let cleaned = String(value.unicodeScalars.filter { safeIdentChars.contains($0) && $0 != " " }).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty && cleaned.lowercased() != "mail-lite-content" {
+                    attributes += " id=\"\(escape(cleaned))\""
+                }
+            } else if name == "width", ["table", "td", "th", "div", "center"].contains(tag),
+                      let px = pixelLength(value), px > 320 {
+                extraStyleDeclarations.append("width:100%;max-width:\(Int(px.rounded()))px")
+            } else if ["title","alt","colspan","rowspan","width","height","align","valign","bgcolor"].contains(name), value.count <= 500 {
                 attributes += " \(name)=\"\(escape(value))\""
             } else if tag == "table", ["cellpadding", "cellspacing", "border"].contains(name),
                       let amount = Int(value), (0...100).contains(amount) {
@@ -402,79 +590,19 @@ enum MailHTML {
                     attributes += " background=\"\(escape(url.absoluteString))\""
                 }
             } else if name == "style" {
-                let properties:Set<String> = [
-                    "color","background-color","background-image","background",
-                    "font","font-size","font-family","font-weight","font-style","font-variant",
-                    "text-decoration","text-align","line-height","letter-spacing","white-space",
-                    "margin","margin-left","margin-right","margin-top","margin-bottom",
-                    "padding","padding-left","padding-right","padding-top","padding-bottom",
-                    "border","border-color","border-width","border-style","border-collapse","border-radius",
-                    "border-top","border-right","border-bottom","border-left",
-                    "border-top-color","border-right-color","border-bottom-color","border-left-color",
-                    "border-top-width","border-right-width","border-bottom-width","border-left-width",
-                    "border-top-style","border-right-style","border-bottom-style","border-left-style",
-                    "vertical-align","width","max-width","min-width","height","min-height","max-height",
-                    "display"
-                ]
-                let declarations = value.split(separator:";").compactMap { item -> String? in
-                    let pieces = item.split(separator:":",maxSplits:1)
-                    guard pieces.count == 2 else { return nil }
-                    let property = pieces[0].trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
-                    let raw = pieces[1].trimmingCharacters(in:.whitespacesAndNewlines)
-                    if property == "background-image" {
-                        if raw.lowercased().contains("gradient(") && SignatureHTML.safeCSSValue(raw) {
-                            return "background-image:" + raw
-                        }
-                        if let urlStr = MailInlineImageReference.extractURLFromStyle(raw),
-                           let file = MailInlineImageReference.attachment(for: urlStr, inline: inline) {
-                            return "background-image:url(mail-inline://message/\(file.id))"
-                        } else if images, let urlStr = MailInlineImageReference.extractURLFromStyle(raw),
-                                  let safeURL = safeCSSBackgroundURL(urlStr) {
-                            return "background-image:url('\(safeURL)')"
-                        }
-                        return nil
-                    }
-                    if property == "background" {
-                        if raw.lowercased().contains("gradient(") && SignatureHTML.safeCSSValue(raw) {
-                            return "background:" + raw
-                        }
-                        if raw.range(of: "url\\s*\\(", options: [.regularExpression, .caseInsensitive]) != nil {
-                            if let urlStr = MailInlineImageReference.extractURLFromStyle(raw),
-                               let file = MailInlineImageReference.attachment(for: urlStr, inline: inline) {
-                                return "background-image:url(mail-inline://message/\(file.id))"
-                            } else if images, let urlStr = MailInlineImageReference.extractURLFromStyle(raw),
-                                      let safeURL = safeCSSBackgroundURL(urlStr) {
-                                return "background-image:url('\(safeURL)')"
-                            }
-                            return nil
-                        }
-                        guard raw.range(of: "url|expression|@|\\\\|[<>]", options: [.regularExpression, .caseInsensitive]) == nil else { return nil }
-                        guard dark else { return "background-color:" + raw }
-                        return "background-color:" + (mapDarkBackground(raw) ?? raw)
-                    }
-                    guard properties.contains(property),
-                          raw.range(of:"url|expression|@|\\\\|[<>]",options:[.regularExpression,.caseInsensitive]) == nil else { return nil }
-                    if property == "font", !SignatureHTML.safeCSSValue(raw) { return nil }
-                    guard dark else { return property + ":" + raw }
-                    switch property {
-                    case "color":
-                        return "color:" + (mapDarkForeground(raw) ?? raw)
-                    case "background-color":
-                        return "background-color:" + (mapDarkBackground(raw) ?? raw)
-                    case "border-color", "border-top-color", "border-right-color", "border-bottom-color", "border-left-color":
-                        return property + ":" + (mapDarkBorder(raw) ?? raw)
-                    case "border", "border-top", "border-right", "border-bottom", "border-left":
-                        return property + ":" + mapDarkShorthand(raw)
-                    default:
-                        return property + ":" + raw
-                    }
-                }.joined(separator:";")
-                if !declarations.isEmpty { attributes += " style=\"\(escape(declarations))\"" }
+                let decls = sanitizeDeclarations(value, tag: tag, inline: inline, images: images, dark: dark)
+                if !decls.isEmpty {
+                    existingStyleDeclarations = existingStyleDeclarations.isEmpty ? decls : "\(existingStyleDeclarations);\(decls)"
+                }
             } else if tag == "a", name == "href",
                       let url = URL(string: value.trimmingCharacters(in: .whitespacesAndNewlines)),
                       Trust.outside(url) {
                 attributes += " href=\"\(escape(url.absoluteString))\" rel=\"noreferrer noopener\""
             }
+        }
+        let combinedStyle = (extraStyleDeclarations + (existingStyleDeclarations.isEmpty ? [] : [existingStyleDeclarations])).joined(separator: ";")
+        if !combinedStyle.isEmpty {
+            attributes += " style=\"\(escape(combinedStyle))\""
         }
         if ["img", "v:imagedata", "imagedata"].contains(tag) {
             let alt = element.attributes?.first(where: { $0.name?.lowercased() == "alt" })?.stringValue
