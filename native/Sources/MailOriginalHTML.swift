@@ -31,7 +31,7 @@ enum MailOriginalHTML {
         var budget = 128
         return part(raw.replacingOccurrences(of: "\r\n", with: "\n"), depth: 0, budget: &budget)
     }
-    private static func parameter(_ name: String, in value: String) -> String? {
+    static func parameter(_ name: String, in value: String) -> String? {
         let pattern = "(?:^|;)\\s*" + NSRegularExpression.escapedPattern(for: name) + "\\s*=\\s*(?:\"([^\"]*)\"|([^;\\s]+))"
         guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
               let match = regex.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)) else { return nil }
@@ -109,7 +109,7 @@ enum MailOriginalHTML {
         default: return nil
         }
     }
-    private static func quotedPrintable(_ body: String) -> Data? {
+    static func quotedPrintable(_ body: String) -> Data? {
         let bytes = Array(body.utf8); var out = Data(), index = 0
         func hex(_ byte: UInt8) -> UInt8? {
             switch byte { case 48...57: return byte - 48; case 65...70: return byte - 55; case 97...102: return byte - 87; default: return nil }

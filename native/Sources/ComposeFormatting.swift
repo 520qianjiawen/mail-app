@@ -318,6 +318,7 @@ private func selectionAfterReplacing(_ range: NSRange, withLength length: Int, s
     return NSRange(location: start, length: max(0, end - start))
 }
 
+#if MAIL_LITE_TESTS
 @MainActor private final class ComposeFormattingTestView: NSTextView {
     let testUndoManager = UndoManager()
     override var undoManager: UndoManager? { testUndoManager }
@@ -439,3 +440,4 @@ private func selectionAfterReplacing(_ range: NSRange, withLength length: Int, s
     mixedHandle.applyLinkFormatting(URL(string: "javascript:alert(1)")!)
     require(mixedView.string == beforeLink, "link formatting rejects non-external URL schemes")
 }
+#endif

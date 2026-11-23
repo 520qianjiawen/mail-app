@@ -416,7 +416,7 @@ private final class ComposerImageTransport: NSObject, WKURLSchemeHandler, URLSes
           ensureBody();imageDisplay();},
         images(value,signatures){remote=value;signatureImages=signatures;imageDisplay()},
         focus(){ensureBody();root.focus();const r=document.createRange(),body=[...root.children].find(n=>!n.hasAttribute('data-ml-signature')&&!n.hasAttribute('data-ml-quote'));if(body){const first=body.firstChild;r.setStart(first&&first.nodeType===Node.TEXT_NODE?first:body,0)}else r.setStart(root,0);r.collapse(true);const s=getSelection();s.removeAllRanges();s.addRange(r);remember()},
-        snapshot(){if(owner&&!verified())revoked=true;return {html:authored(root),outgoingHTML:'<div style="font:12pt Verdana,Arial,sans-serif;color:#000">'+authored(root,false)+'</div>',text:root.innerText,signature:!revoked?owner:null}},
+        snapshot(){if(owner&&!verified())revoked=true;return {html:authored(root),outgoingHTML:'<div style="font:12pt Verdana,Arial,sans-serif;color:#000">'+authored(root,false).replace(/\u200b/g,'')+'</div>',text:(root.innerText||'').replace(/\u200b/g,''),signature:!revoked?owner:null}},
         signature(html,key,identity,reference,beforeQuote,allowInsert){
           let node=owner?verified():null;if((owner&&!node)||revoked){revoked=true;return 'protected'};
           const quote=root.querySelector('[data-ml-quote]');if(beforeQuote&&!quote)return 'protected';

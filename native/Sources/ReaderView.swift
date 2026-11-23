@@ -28,8 +28,16 @@ struct ReaderPane: View {
     @State private var memoHasRemote: Bool = false
     @State private var memoPlainText: String = ""
 
+    @State private var translationSource: MailTranslationLanguage = .auto
+    @State private var translationTarget: MailTranslationLanguage = .zh
+    @State private var translatedEmail: MailTranslatedEmail?
+    @State private var isTranslating = false
+    @State private var showTranslation = false
+    @State private var translationError: String?
+    @State private var translationTask: Task<Void, Never>?
+
     private func bodyRenderKey(_ detail: MailDetail) -> String {
-        "\(detail.message.key):\(expandQuotedHistory):\(showRemoteImages):\(state.preferences.value.loadRemoteImages):\(isDark):\(paperBody)"
+        "\(detail.message.key):\(expandQuotedHistory):\(showRemoteImages):\(state.preferences.value.loadRemoteImages):\(isDark):\(paperBody):\(showTranslation):\(translatedEmail?.bilingualHTML.count ?? 0)"
     }
 
     private var message: MailMessage? {
@@ -99,6 +107,17 @@ struct ReaderPane: View {
             showRecipients = false
             expandedThreadKeys = []
             dismissExternalBanner = false
+            translationTask?.cancel()
+            translationTask = nil
+            translatedEmail = nil
+            isTranslating = false
+            showTranslation = false
+            translationError = nil
+        }
+        .onAppear {
+            if let saved = MailTranslationLanguage(rawValue: state.preferences.value.translationTargetLang), saved != .auto {
+                translationTarget = saved
+            }
         }
     }
 
@@ -123,15 +142,17 @@ struct ReaderPane: View {
             let images = showRemoteImages || state.preferences.value.loadRemoteImages
             let dark = isDark && !paperBody
             let paper = isDark && paperBody
+            let activeTranslation = showTranslation ? translatedEmail : nil
             let worker = Task.detached(priority: .userInitiated) { () -> (MailHistoryProjection.Result, String, [String], Bool, String) in
-                let projection = MailHistoryProjection.summary(detail.html)
-                let displayed = shouldExpand ? detail.html : projection.html
+                let baseHTML = activeTranslation?.bilingualHTML ?? detail.html
+                let projection = MailHistoryProjection.summary(baseHTML)
+                let displayed = shouldExpand || activeTranslation != nil ? baseHTML : projection.html
                 let rendered = MailHTML.document(displayed, inline: detail.inline,
                                                  images: images, dark: dark, paper: paper)
                 let sources = MailImageDiagnostics.providerSessionSources(detail)
                 let remote = detail.html.range(of: "(?:src|background)\\s*=\\s*['\"]?https?://",
                                                options: [.regularExpression, .caseInsensitive]) != nil
-                let plain = MailHTML.plainText(displayed)
+                let plain = activeTranslation?.translatedPlainText ?? MailHTML.plainText(displayed)
                 return (projection, rendered, sources, remote, plain)
             }
             let result = await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
@@ -167,6 +188,19 @@ struct ReaderPane: View {
                     snoozedBanner(message)
                     if isExternalSender(detail?.from ?? message.sender, accountID: message.accountID) && !dismissExternalBanner {
                         externalBanner(detail?.from ?? message.sender)
+                    }
+                    if let detail {
+                        MailTranslationBar(
+                            state: state,
+                            sourceLang: $translationSource,
+                            targetLang: $translationTarget,
+                            isTranslating: isTranslating,
+                            isShowingTranslation: showTranslation && translatedEmail != nil,
+                            usedEngine: translatedEmail?.engine,
+                            error: translationError,
+                            onTranslate: { translateCurrentEmail(detail) },
+                            onToggleOriginal: { showTranslation = false }
+                        )
                     }
                     if let detail, !detail.visibleAttachments.isEmpty {
                         MailAttachmentSection(files: detail.visibleAttachments, message: message, state: state)
@@ -453,6 +487,14 @@ struct ReaderPane: View {
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("reader.subject")
+            if showTranslation, let translatedSubject = translatedEmail?.translatedSubject, !translatedSubject.isEmpty {
+                Text(translatedSubject)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(Palette.secondaryText)
+                    .lineSpacing(2)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             HStack(spacing: 6) {
                 if let account = state.accounts.first(where: { $0.id == message.accountID }) {
                     HStack(spacing: 4) {
@@ -899,6 +941,50 @@ struct ReaderPane: View {
         html.range(of: "(?:src|background)\\s*=\\s*['\"]?https?://", options: [.regularExpression, .caseInsensitive]) != nil
     }
 
+    private func translateCurrentEmail(_ detail: MailDetail) {
+        translationTask?.cancel()
+        translationError = nil
+        let source = translationSource
+        let target = translationTarget
+        let engines = state.preferences.value.translationEngines.compactMap(MailTranslationEngine.init(rawValue:))
+        let engineOrder = engines.isEmpty ? [.bing, .google] : engines
+        let cacheKey = "\(detail.message.key)|\(source.rawValue)|\(target.rawValue)|\(engineOrder.map(\.rawValue).joined(separator: ","))"
+        let messageKey = detail.message.key
+        isTranslating = true
+
+        translationTask = Task { @MainActor in
+            if let cached = await MailTranslationService.shared.cached(for: cacheKey) {
+                guard !Task.isCancelled, state.activeKey == messageKey else { return }
+                translatedEmail = cached
+                showTranslation = true
+                isTranslating = false
+                return
+            }
+            do {
+                let projection = MailHistoryProjection.summary(detail.html)
+                let htmlToTranslate = expandQuotedHistory ? detail.html : projection.html
+                let result = try await MailBilingualTranslator.translateEmail(
+                    subject: detail.message.subject,
+                    html: htmlToTranslate,
+                    from: source,
+                    to: target,
+                    engines: engineOrder
+                )
+                guard !Task.isCancelled, state.activeKey == messageKey else { return }
+                await MailTranslationService.shared.storeCache(result, for: cacheKey)
+                translatedEmail = result
+                showTranslation = true
+                isTranslating = false
+            } catch is CancellationError {
+                isTranslating = false
+            } catch {
+                guard state.activeKey == messageKey else { return }
+                isTranslating = false
+                translationError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            }
+        }
+    }
+
     private func printMessage() {
         guard let webView = bodyWebView else { state.status = "正文尚未就绪"; return }
         webView.createPDF { result in
@@ -1250,17 +1336,43 @@ struct MailBodyView: NSViewRepresentable {
 
 @MainActor final class AttachmentPreviewer: NSObject, @preconcurrency QLPreviewPanelDataSource {
     static let shared = AttachmentPreviewer()
-    private var directory: URL?
+    private var createdDirectories: [URL] = []
     private var urls: [URL] = []
 
+    override init() {
+        super.init()
+        cleanupStaleDirectories()
+    }
+
+    private func cleanupStaleDirectories() {
+        let tmp = FileManager.default.temporaryDirectory
+        guard let entries = try? FileManager.default.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil) else { return }
+        for entry in entries where entry.lastPathComponent.hasPrefix("MailLitePreview-") {
+            try? FileManager.default.removeItem(at: entry)
+        }
+    }
+
+    func cleanup() {
+        urls = []
+        for dir in createdDirectories {
+            try? FileManager.default.removeItem(at: dir)
+        }
+        createdDirectories.removeAll()
+    }
+
     func temporaryFile(name: String, data: Data) throws -> URL {
+        // Keep only the most recent few temporary preview folders to avoid accumulating plaintext attachments in /tmp.
+        while createdDirectories.count >= 3 {
+            let old = createdDirectories.removeFirst()
+            try? FileManager.default.removeItem(at: old)
+        }
         let base = FileManager.default.temporaryDirectory.appendingPathComponent("MailLitePreview-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let safe = (name as NSString).lastPathComponent.isEmpty ? "附件" : (name as NSString).lastPathComponent
         let url = base.appendingPathComponent(safe)
         try data.write(to: url, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-        directory = base
+        createdDirectories.append(base)
         return url
     }
 

@@ -15,6 +15,7 @@ import AppKit
 @MainActor func runMailWorkflowRepairTests(_ require: (Bool, String) -> Void) async {
     await runMailImageByteCacheTests(require)
     await runMailSentStatusTests(require)
+    runMailDeliveryStatusTests(require)
     await runMailForwardMarkerTests(require)
     await runMailAttachmentPreviewTests(require)
     await runMailListCountryTests(require)

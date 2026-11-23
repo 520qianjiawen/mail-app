@@ -54,24 +54,26 @@ enum ComposeMode: String { case new, reply, replyAll, forward, edit }
         model.cloudTask?.cancel()
         model.syncing = false
         Task { @MainActor in
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let flushed = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
                 var finished = false
                 Task { @MainActor in
                     _ = await self.model.persistUnlessUntouchedFlushed()
                     if !finished {
                         finished = true
-                        continuation.resume()
+                        continuation.resume(returning: true)
                     }
                 }
                 Task { @MainActor in
                     try? await Task.sleep(nanoseconds: 500_000_000)
                     if !finished {
                         finished = true
-                        continuation.resume()
+                        continuation.resume(returning: false)
                     }
                 }
             }
-            self.model.persistFallbackDraft()
+            if !flushed {
+                self.model.persistFallbackDraft()
+            }
             self.closeWindow()
         }
     }
@@ -894,7 +896,7 @@ struct ComposeView: View {
                 Label("追踪", systemImage: "eye")
             }
             .toggleStyle(.button).controlSize(.small)
-            .help("记录这封邮件的打开情况；需要在设置中连接自己的追踪服务。")
+            .help("记录这封邮件的打开情况（会附加 1×1 外部统计像素，可能提高进入客户垃圾箱的概率；重要商务邮件建议关闭）。")
             .accessibilityIdentifier("compose.mailTracking")
             Menu {
                 Button("稍后发送…", systemImage: "clock.badge.checkmark") { model.showSchedulePicker = true }

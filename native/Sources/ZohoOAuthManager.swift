@@ -28,8 +28,8 @@ struct ZohoOAuthCredential: Sendable {
     let email: String       // primary email address of the account
     let region: String      // e.g. "zoho.com", "zoho.eu", "zoho.com.cn"
 
-    var tokenURL: URL { URL(string: "https://accounts.\(region)/oauth/v2/token")! }
-    var apiBase: URL { URL(string: "https://mail.\(region)/api/accounts/\(accountID)/")! }
+    var tokenURL: URL? { URL(string: "https://accounts.\(region)/oauth/v2/token") }
+    var apiBase: URL? { URL(string: "https://mail.\(region)/api/accounts/\(accountID)/") }
 }
 
 // ─── Accounts using official OAuth REST API ────────────────────────────────
@@ -129,15 +129,18 @@ actor ZohoOAuthManager {
 
     private func refresh(_ credential: ZohoOAuthCredential) async throws -> String {
         let refreshToken = try ZohoOAuthKeychain.refreshToken(for: credential.email) ?? credential.refreshToken
-        var req = URLRequest(url: credential.tokenURL)
+        guard let tokenURL = credential.tokenURL else { throw MailFailure.auth }
+        var req = URLRequest(url: tokenURL)
         req.httpMethod = "POST"
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        let body = [
-            "grant_type=refresh_token",
-            "client_id=\(credential.clientID)",
-            "client_secret=\(credential.clientSecret)",
-            "refresh_token=\(refreshToken)"
-        ].joined(separator: "&")
+        var form = URLComponents()
+        form.queryItems = [
+            URLQueryItem(name: "grant_type", value: "refresh_token"),
+            URLQueryItem(name: "client_id", value: credential.clientID),
+            URLQueryItem(name: "client_secret", value: credential.clientSecret),
+            URLQueryItem(name: "refresh_token", value: refreshToken)
+        ]
+        guard let body = form.percentEncodedQuery else { throw MailFailure.auth }
         req.httpBody = body.data(using: .utf8)
         req.timeoutInterval = 15
 
@@ -161,8 +164,9 @@ extension ZohoOAuthManager {
                      credential: ZohoOAuthCredential) async throws -> [[String: Any]] {
         let token = try await accessToken(for: credential)
 
-        var comps = URLComponents(url: credential.apiBase.appendingPathComponent(path),
-                                  resolvingAgainstBaseURL: false)!
+        guard let apiBase = credential.apiBase,
+              var comps = URLComponents(url: apiBase.appendingPathComponent(path),
+                                        resolvingAgainstBaseURL: false) else { throw MailFailure.response }
         comps.queryItems = query.sorted { $0.key < $1.key }
                                 .map { URLQueryItem(name: $0.key, value: $0.value) }
         guard let url = comps.url else { throw MailFailure.response }
@@ -195,8 +199,9 @@ extension ZohoOAuthManager {
                        credential: ZohoOAuthCredential) async throws -> [String: Any] {
         let token = try await accessToken(for: credential)
 
-        var comps = URLComponents(url: credential.apiBase.appendingPathComponent(path),
-                                  resolvingAgainstBaseURL: false)!
+        guard let apiBase = credential.apiBase,
+              var comps = URLComponents(url: apiBase.appendingPathComponent(path),
+                                        resolvingAgainstBaseURL: false) else { throw MailFailure.response }
         if !query.isEmpty {
             comps.queryItems = query.sorted { $0.key < $1.key }
                                     .map { URLQueryItem(name: $0.key, value: $0.value) }
@@ -227,7 +232,8 @@ extension ZohoOAuthManager {
     /// Calls PUT /updatemessage with a Bearer token to update message state (trash, spam, read, unread, flag, move, etc.).
     func updateMessage(payload: [String: Any], credential: ZohoOAuthCredential) async throws {
         let token = try await accessToken(for: credential)
-        let url = credential.apiBase.appendingPathComponent("updatemessage")
+        guard let apiBase = credential.apiBase else { throw MailFailure.response }
+        let url = apiBase.appendingPathComponent("updatemessage")
         var req = URLRequest(url: url)
         req.httpMethod = "PUT"
         req.setValue("Zoho-oauthtoken \(token)", forHTTPHeaderField: "Authorization")

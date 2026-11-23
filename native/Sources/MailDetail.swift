@@ -278,11 +278,19 @@ enum MailHTML {
                 }
 
                 if anchorDepth > 0 {
+                    func tagHasStyle(from start: Int) -> Bool {
+                        var k = start
+                        while k < count && utf8[k] != b_greater { k += 1 }
+                        guard k > start else { return false }
+                        let slice = String(decoding: utf8[start..<k], as: UTF8.self)
+                        return slice.range(of: #"(?:^|\s)style\s*="#, options: [.regularExpression, .caseInsensitive]) != nil
+                    }
                     // Inside anchor: check <div ...
                     if c1 == 100 && i + 3 < count && (utf8[i + 2] | 0x20) == 105 && (utf8[i + 3] | 0x20) == 118 {
                         let delim = i + 4 < count ? utf8[i + 4] : 0
                         if delim == 62 || isTagDelim(delim) {
-                            result.append(contentsOf: "<span style=\"display:block\"".utf8)
+                            let prefix = tagHasStyle(from: i + 4) ? "<span" : "<span style=\"display:block\""
+                            result.append(contentsOf: prefix.utf8)
                             i += 4 // skips "<div"
                             continue
                         }
@@ -304,7 +312,8 @@ enum MailHTML {
                     if c1 == 112 {
                         let delim = i + 2 < count ? utf8[i + 2] : 0
                         if delim == 62 || isTagDelim(delim) {
-                            result.append(contentsOf: "<span style=\"display:block;margin:1em 0\"".utf8)
+                            let prefix = tagHasStyle(from: i + 2) ? "<span" : "<span style=\"display:block;margin:1em 0\""
+                            result.append(contentsOf: prefix.utf8)
                             i += 2 // skips "<p"
                             continue
                         }
@@ -342,6 +351,16 @@ enum MailHTML {
                 .replacingOccurrences(of:"<imagedata",with:"<img data-vml=\"true\"",options:.caseInsensitive)
         }
         return try? XMLDocument(data:Data(("<meta http-equiv=\"Content-Type\" content=\"text/html; charset=UTF-8\">"+unicode).utf8),options:[.documentTidyHTML,.nodeLoadExternalEntitiesNever])
+    }
+    private static func safeCSSBackgroundURL(_ raw: String) -> String? {
+        guard let url = URL(string: raw), url.scheme?.lowercased() == "https",
+              url.user == nil, url.password == nil else { return nil }
+        let value = url.absoluteString
+        guard value.count <= 2048,
+              value.rangeOfCharacter(from: CharacterSet(charactersIn: "'\"()\\;<>").union(.whitespacesAndNewlines).union(.controlCharacters)) == nil else {
+            return nil
+        }
+        return value
     }
     static func escape(_ text:String) -> String { text.replacingOccurrences(of:"&",with:"&amp;").replacingOccurrences(of:"<",with:"&lt;").replacingOccurrences(of:">",with:"&gt;").replacingOccurrences(of:"\"",with:"&quot;").replacingOccurrences(of:"'",with:"&#39;") }
     static func document(_ html:String, inline:[MailAttachment] = [], images:Bool = false, dark:Bool = false, paper:Bool = false, sessionImages:[String:String] = [:]) -> String {
@@ -410,8 +429,8 @@ enum MailHTML {
                            let file = MailInlineImageReference.attachment(for: urlStr, inline: inline) {
                             return "background-image:url(mail-inline://message/\(file.id))"
                         } else if images, let urlStr = MailInlineImageReference.extractURLFromStyle(raw),
-                                  let url = URL(string: urlStr), url.scheme == "https", url.user == nil, url.password == nil {
-                            return "background-image:url(\(url.absoluteString))"
+                                  let safeURL = safeCSSBackgroundURL(urlStr) {
+                            return "background-image:url('\(safeURL)')"
                         }
                         return nil
                     }
@@ -424,8 +443,8 @@ enum MailHTML {
                                let file = MailInlineImageReference.attachment(for: urlStr, inline: inline) {
                                 return "background-image:url(mail-inline://message/\(file.id))"
                             } else if images, let urlStr = MailInlineImageReference.extractURLFromStyle(raw),
-                                      let url = URL(string: urlStr), url.scheme == "https", url.user == nil, url.password == nil {
-                                return "background-image:url(\(url.absoluteString))"
+                                      let safeURL = safeCSSBackgroundURL(urlStr) {
+                                return "background-image:url('\(safeURL)')"
                             }
                             return nil
                         }

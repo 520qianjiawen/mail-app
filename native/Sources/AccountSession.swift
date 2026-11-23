@@ -54,7 +54,9 @@ import WebKit
         webView.uiDelegate = self
         webView.setAccessibilityLabel("Zoho 登录 · \(account.name)")
         webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+        #if DEBUG
         if #available(macOS 13.3, *) { webView.isInspectable = true }
+        #endif
     }
 
     func loadIfNeeded() {
@@ -102,9 +104,9 @@ import WebKit
         let bar = NSVisualEffectView()
         bar.material = .headerView
         bar.blendingMode = .withinWindow
-        let back = NSButton(image: NSImage(systemSymbolName: "chevron.left", accessibilityDescription: "后退")!, target: self, action: #selector(goBack))
-        let reload = NSButton(image: NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "刷新")!, target: self, action: #selector(reloadPage))
-        let external = NSButton(image: NSImage(systemSymbolName: "safari", accessibilityDescription: "在浏览器打开")!, target: self, action: #selector(openInBrowser))
+        let back = NSButton(image: (NSImage(systemSymbolName: "chevron.left", accessibilityDescription: "后退") ?? NSImage()), target: self, action: #selector(goBack))
+        let reload = NSButton(image: (NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "刷新") ?? NSImage()), target: self, action: #selector(reloadPage))
+        let external = NSButton(image: (NSImage(systemSymbolName: "safari", accessibilityDescription: "在浏览器打开") ?? NSImage()), target: self, action: #selector(openInBrowser))
         let diagnose = NSButton(title: "诊断", target: self, action: #selector(showDiagnostics))
         let cancel = NSButton(title: "取消", target: self, action: #selector(cancelLogin))
         for button in [back, reload, external] { button.bezelStyle = .accessoryBarAction }

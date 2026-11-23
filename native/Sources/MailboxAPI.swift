@@ -48,7 +48,24 @@ import WebKit
         guard Trust.numericID(content["messageId"]) == message.id,
               let fetchedHTML = content["content"] as? String,
               fetchedHTML.utf8.count <= MailBodyPolicy.maximumBytes else { throw MailFailure.response }
-        let html = fetchedHTML
+        var html = fetchedHTML
+        var recovery = "not-needed"
+        if MailOriginalHTML.needsRecovery(html) {
+            do {
+                let original = try await ZohoOAuthManager.shared.objectRequest(path: "messages/\(message.id)/originalmessage", credential: credential)
+                if (original["messageId"] == nil || Trust.numericID(original["messageId"]) == message.id),
+                   let raw = original["content"] as? String {
+                    if raw.utf8.count > MailOriginalHTML.limit { recovery = "original-too-large" }
+                    else if let full = MailOriginalHTML.html(raw) {
+                        if MailOriginalHTML.improves(full, over: html) {
+                            html = full
+                            recovery = MailOriginalHTML.needsRecovery(full) ? "original-partial" : "original-mime"
+                        } else { recovery = "original-empty" }
+                    } else { recovery = "original-unparseable" }
+                } else { recovery = "original-invalid-response" }
+            } catch let failure as MailFailure { recovery = "original-read-failed:" + failure.label }
+              catch { recovery = "original-read-failed" }
+        }
         var files: [String: Any] = [:]
         if MailInlineImageReference.shouldLoadAttachmentInfo(message: message, metadata: metadata, html: html) || html.range(of: "<img", options: .caseInsensitive) != nil {
             if let info = try? await ZohoOAuthManager.shared.objectRequest(path: prefix + "attachmentinfo", query: ["includeInline": "true"], credential: credential) {
@@ -77,6 +94,7 @@ import WebKit
         }
         detail.rfcMessageID = field("Message-ID"); detail.rfcReferences = field("References"); detail.rfcInReplyTo = field("In-Reply-To")
         detail.sourceIP = MailSourceIP.parse(headers)
+        detail.imageSourceRecovery = recovery
         detail.replyHeadersChecked = true
         return detail
     }

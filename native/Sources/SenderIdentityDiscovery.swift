@@ -21,6 +21,7 @@ enum SenderIdentityDiscovery {
     }
 }
 
+#if MAIL_LITE_TESTS
 func runSenderIdentityDiscoveryTests(_ require: (Bool, String) -> Void) {
     let values = SenderIdentityDiscovery.parse(primary: "main@example.test", accountName: "Primary server name", rows: [
         ["fromAddress": "MAIN@example.test", "displayName": "Specific primary"],
@@ -35,3 +36,4 @@ func runSenderIdentityDiscoveryTests(_ require: (Bool, String) -> Void) {
     let fallback = SenderIdentityDiscovery.parse(primary: "main@example.test", accountName: "Primary only", rows: [], allowedAddresses: ["main@example.test", "alias@example.test"])
     require(fallback.first?.displayName == "Primary only" && fallback.last?.displayName == nil, "account-wide display name never becomes an invented alias default")
 }
+#endif

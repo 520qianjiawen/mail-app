@@ -179,7 +179,7 @@ struct SettingsView: View {
                 HStack(spacing: 8) {
                     Button("新建文件夹…") { newFolder(accountID) }.buttonStyle(PrimaryButtonStyle())
                     if let trash = state.systemFolder(accountID, "Trash") {
-                        Button("清空回收站…") { state.emptyFolder(state.accounts.first { $0.id == accountID }!, trash) }
+                        Button("清空回收站…") { if let account = state.accounts.first(where: { $0.id == accountID }) { state.emptyFolder(account, trash) } }
                             .buttonStyle(GhostButtonStyle(tint: Palette.rose))
                     }
                 }
@@ -250,6 +250,7 @@ struct SettingsView: View {
     private var reading: some View {
         VStack(alignment: .leading, spacing: 14) {
             sectionTitle("阅读与编写偏好", detail: "个性化设置邮件显示、编写与默认密送规则，保存在本机。")
+            MailTranslationSettingsCard(state: state)
             MailIPLocationSettingsView()
             SettingsCard(title: "外观主题") {
                 VStack(alignment: .leading, spacing: 8) {
@@ -517,7 +518,7 @@ struct SettingsView: View {
         field.frame = NSRect(x: 0, y: 0, width: 300, height: 24)
         alert.accessoryView = field
         alert.addButton(withTitle: "创建"); alert.addButton(withTitle: "取消")
-        if alert.runModal() == .alertFirstButtonReturn { state.createFolder(accountID: accountID, name: field.stringValue, parent: nil) }
+        if alert.runModal() == .alertFirstButtonReturn { let clean = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines); if !clean.isEmpty { state.createFolder(accountID: accountID, name: clean, parent: nil) } }
     }
 
     private func renameFolder(_ accountID: String, _ folder: MailFolder) {
@@ -527,7 +528,7 @@ struct SettingsView: View {
         alert.accessoryView = field
         alert.addButton(withTitle: "保存"); alert.addButton(withTitle: "取消")
         if alert.runModal() == .alertFirstButtonReturn {
-            state.renameFolder(accountID: accountID, folder: folder, name: field.stringValue)
+            let clean = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines); if !clean.isEmpty { state.renameFolder(accountID: accountID, folder: folder, name: clean) }
         }
     }
 
@@ -541,7 +542,7 @@ struct SettingsView: View {
         field.frame = NSRect(x: 0, y: 0, width: 300, height: 24)
         alert.accessoryView = field
         alert.addButton(withTitle: "创建"); alert.addButton(withTitle: "取消")
-        if alert.runModal() == .alertFirstButtonReturn { state.createLabel(accountID: account.id, name: field.stringValue) }
+        if alert.runModal() == .alertFirstButtonReturn { let clean = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines); if !clean.isEmpty { state.createLabel(accountID: account.id, name: clean) } }
     }
 }
 

@@ -53,6 +53,8 @@ enum ListFilter: Int, CaseIterable, Identifiable {
     let imageBytes = MailImageByteCache()
     let notifier = Notifier()
     lazy var tracking = MailTrackingController(directory: preferences.directory, fixture: fixture)
+    lazy var deliveryReports = MailDeliveryStore(directory: preferences.directory)
+    private var deliveryTask: Task<Void, Never>?
 
     @Published var accounts: [MailAccount]
     @Published var scope = Scope()
@@ -160,6 +162,7 @@ enum ListFilter: Int, CaseIterable, Identifiable {
     }
 
     init(fixture: Bool = false, syncHooks: MailSyncHooks? = nil) {
+        #if MAIL_LITE_TESTS
         self.fixture = fixture
         self.syncHooks = syncHooks
         let prefs: PreferenceFile
@@ -173,6 +176,11 @@ enum ListFilter: Int, CaseIterable, Identifiable {
         } else {
             prefs = PreferenceFile()
         }
+        #else
+        self.fixture = false
+        self.syncHooks = nil
+        let prefs = PreferenceFile()
+        #endif
         let previousSignatures = prefs.value.accountSignatures
         SignaturePolicy.migrate(&prefs.value)
         if previousSignatures != prefs.value.accountSignatures { prefs.save() }
@@ -266,8 +274,10 @@ enum ListFilter: Int, CaseIterable, Identifiable {
         contextSearchTask?.cancel(); contextSearchTask = nil
         primarySenderSync.stop()
         tracking.stop()
+        deliveryTask?.cancel(); deliveryTask = nil
         mailReminderStore.stop()
         for session in accountSessions.values { session.finishLogin(false) }
+        AttachmentPreviewer.shared.cleanup()
         started = false
         stopped = true
         signatureFetchLifetime &+= 1
@@ -388,6 +398,54 @@ enum ListFilter: Int, CaseIterable, Identifiable {
         guard started, !stopped, lifetime == syncLifetime else { return }
         updateStatus()
         rebuildRows()
+        scheduleDeliveryChecks()
+    }
+
+    private func scheduleDeliveryChecks() {
+        guard !fixture, !stopped, deliveryTask == nil else { return }
+        let candidates = messageStore.values.filter { message in
+            MailDeliveryParser.candidate(message) && !deliveryReports.contains(message) && accounts.contains(where: { $0.id == message.accountID })
+        }.sorted { $0.date > $1.date }.prefix(20)
+        guard !candidates.isEmpty else { return }
+        deliveryTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.deliveryTask = nil }
+            for message in candidates {
+                guard !Task.isCancelled, !self.stopped else { return }
+                await self.inspectDeliveryReport(message)
+            }
+        }
+    }
+
+    private func inspectDeliveryReport(_ message: MailMessage) async {
+        guard !fixture, MailDeliveryParser.candidate(message), !deliveryReports.contains(message),
+              let account = accounts.first(where: { $0.id == message.accountID }) else { return }
+        let lifetime = syncLifetime
+        do {
+            let value: [String: Any]
+            if let context = sessions[account.id],
+               let credential = zohoOAuthAccounts.first(where: { $0.email.caseInsensitiveCompare(context.email) == .orderedSame }) {
+                guard credential.accountID == message.remoteID, message.origin.host == "mail.\(credential.region)" else { return }
+                value = try await ZohoOAuthManager.shared.objectRequest(path: "messages/\(message.id)/originalmessage", credential: credential)
+            } else {
+                let web = session(account)
+                try await web.ready()
+                let token = try await api.csrf(web.store, origin: message.origin)
+                let url = message.origin.appendingPathComponent("api/accounts/\(message.remoteID)/messages/\(message.id)/originalmessage")
+                guard let result = try await api.browserRequest(url, csrf: token, browser: web.webView, responseLimit: 48 * 1024 * 1024) as? [String: Any] else { return }
+                value = result
+            }
+            guard !Task.isCancelled, acceptsLifetimeReply(accountID: account.id, lifetime: lifetime),
+                  value["messageId"] == nil || Trust.numericID(value["messageId"]) == message.id,
+                  let raw = value["content"] as? String else { return }
+            let failures = MailDeliveryParser.parse(raw)
+            try deliveryReports.save(MailDeliveryRecord(accountID: account.id, remoteID: message.remoteID,
+                origin: message.origin, bounceKey: message.key, date: message.date, failures: failures))
+            objectWillChange.send()
+        } catch {
+            // Keep existing delivery evidence on transport/auth/storage errors.
+            // A later synchronization retries; failure here never changes read state.
+        }
     }
 
     /// Called only after the server acknowledges a mutation. Do not blindly
@@ -528,6 +586,18 @@ enum ListFilter: Int, CaseIterable, Identifiable {
                 guard !Task.isCancelled, generation == self.generation, scope == requestScope,
                       acceptsReply(accountID: account.id, lifetime: fence.lifetime, revision: fence.mutationRevision) else { continue }
                 guard mergeObservation(page, account: account, query: query, replacing: !more, serial: fence.observationSerial) else { continue }
+                // A complete, successful Inbox unread query is an authoritative
+                // counter observation. Cached message metadata may include old
+                // unread flags and must not override an empty result.
+                if !more, !page.more, requestFilter == .unread,
+                   [.all, .unread, .folder].contains(requestScope.kind),
+                   let current = sessions[account.id], let inbox = current.inbox,
+                   query.identifier == inbox.id, page.folderID == inbox.id,
+                   var updated = sessions[account.id],
+                   let index = updated.folders.firstIndex(where: { $0.id == inbox.id }) {
+                    updated.folders[index].unread = Set(page.messages.filter { $0.unread }.map(\.key)).count
+                    adopt(updated, account: account, observationSerial: fence.observationSerial)
+                }
                 accountErrors[account.id] = nil
                 if !fixture, labelsByAccount[account.id] == nil { await loadLabels(account) }
             } catch {
@@ -1105,11 +1175,15 @@ enum ListFilter: Int, CaseIterable, Identifiable {
         guard let account = accounts.first(where: { $0.id == message.accountID }) else { throw MailFailure.auth }
         if let email = sessions[account.id]?.email,
            let credential = zohoOAuthAccounts.first(where: { $0.email == email }) {
-            return try await api.oauthDetail(message, credential: credential)
+            let detail = try await api.oauthDetail(message, credential: credential)
+            await inspectDeliveryReport(message)
+            return detail
         }
         let web = session(account)
         try await web.ready()
-        return try await api.detail(message, store: web.store, browser: web.webView)
+        let detail = try await api.detail(message, store: web.store, browser: web.webView)
+        await inspectDeliveryReport(message)
+        return detail
     }
 
     func loadDetail(_ message: MailMessage) async -> MailDetail? {
@@ -1390,9 +1464,6 @@ enum ListFilter: Int, CaseIterable, Identifiable {
     }
 
     func setVacation(_ account: MailAccount, enabled: Bool, message: String) {
-        preferences.value.vacationEnabled[account.id] = enabled
-        preferences.value.vacationMessage[account.id] = message
-        preferences.save()
         guard !fixture else { status = "测试模式"; return }
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -1402,6 +1473,9 @@ enum ListFilter: Int, CaseIterable, Identifiable {
                 try await session.ready()
                 try await self.api.setVacation(enabled: enabled, message: message, context: context,
                                                store: session.store, browser: session.webView)
+                self.preferences.value.vacationEnabled[account.id] = enabled
+                self.preferences.value.vacationMessage[account.id] = message
+                self.preferences.save()
                 self.status = enabled ? "假期自动回复已开启" : "假期自动回复已关闭"
             } catch {
                 self.status = "假期回复设置未确认：\((error as? MailFailure)?.label ?? "服务器未接受此请求")"
@@ -1436,12 +1510,30 @@ enum ListFilter: Int, CaseIterable, Identifiable {
                 }
                 let targets = raw.components(separatedBy: ",").map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " <>")) }
                 if let http = targets.first(where: { $0.lowercased().hasPrefix("http") }), let url = URL(string: http), Trust.outside(url) {
+                    let alert = NSAlert()
+                    alert.messageText = "确认向外部地址发送退订请求？"
+                    alert.informativeText = "将向 \(url.host ?? url.absoluteString) 发送退订请求，请确认该发件人可信后再继续。"
+                    alert.addButton(withTitle: "取消")
+                    alert.addButton(withTitle: "确认退订")
+                    guard alert.runModal() == .alertSecondButtonReturn else {
+                        self.status = "已取消退订"
+                        return
+                    }
                     var request = URLRequest(url: url)
+                    request.httpShouldHandleCookies = false
                     if (headers["list-unsubscribe-post"] ?? "").lowercased().contains("one-click") {
                         request.httpMethod = "POST"
-                        request.setValue("List-Unsubscribe=One-Click", forHTTPHeaderField: "Content-Type")
+                        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+                        request.httpBody = "List-Unsubscribe=One-Click".data(using: .utf8)
                     }
-                    _ = try? await URLSession.shared.data(for: request)
+                    let config = URLSessionConfiguration.ephemeral
+                    config.httpShouldSetCookies = false
+                    config.httpCookieStorage = nil
+                    config.urlCache = nil
+                    config.timeoutIntervalForRequest = 15
+                    let unsubSession = URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
+                    defer { unsubSession.finishTasksAndInvalidate() }
+                    _ = try? await unsubSession.data(for: request)
                     self.status = "已发送退订请求"
                 } else if let mailto = targets.first(where: { $0.lowercased().hasPrefix("mailto:") }),
                           let address = MailAddresses.extract(mailto).first {
@@ -2508,7 +2600,9 @@ enum ListFilter: Int, CaseIterable, Identifiable {
         open(rows[next], preferLatest: true)
     }
 
-    // MARK: - Fixture data
+    // MARK: - Fixture data (tests only)
+
+    #if MAIL_LITE_TESTS
 
     func seedFixture() {
         guard messageStore.isEmpty else { return }
@@ -2583,4 +2677,11 @@ enum ListFilter: Int, CaseIterable, Identifiable {
         }
         return detail
     }
+    #else
+    func seedFixture() {}
+    private func fixtureSession(_ account: MailAccount) -> MailboxSession? { nil }
+    private func fixtureDetail(_ message: MailMessage) -> MailDetail {
+        MailDetail(message: message, from: message.sender, to: "", cc: "", replyTo: "", html: "", attachments: [], inline: [])
+    }
+    #endif
 }

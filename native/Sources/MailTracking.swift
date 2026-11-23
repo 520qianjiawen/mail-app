@@ -172,18 +172,22 @@ enum MailTrackingHTML {
 
 final class MailTrackingAPI: @unchecked Sendable {
     let session: URLSession
+    private let ownsSession: Bool
     init(session: URLSession? = nil) {
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = nil; config.urlCache = nil
         config.timeoutIntervalForRequest = 20; config.timeoutIntervalForResource = 30
+        self.ownsSession = session == nil
         self.session = session ?? URLSession(configuration: config, delegate: NoTrackingRedirect(), delegateQueue: nil)
     }
+    deinit { if ownsSession { session.invalidateAndCancel() } }
     func request(_ path: String, fields: [String: Any]? = nil, query: [URLQueryItem] = [], connection: MailTrackingConnection) async throws -> [String: Any] {
         guard connection.valid, let origin = connection.origin else { throw MailTrackingFailure.authentication }
         guard ["api/v1/status", "api/v1/messages", "api/v1/events"].contains(path) else { throw MailTrackingFailure.response }
-        var parts = URLComponents(url: origin.appendingPathComponent(path), resolvingAgainstBaseURL: false)!
+        guard var parts = URLComponents(url: origin.appendingPathComponent(path), resolvingAgainstBaseURL: false) else { throw MailTrackingFailure.response }
         parts.queryItems = query.isEmpty ? nil : query
-        var request = URLRequest(url: parts.url!)
+        guard let url = parts.url else { throw MailTrackingFailure.response }
+        var request = URLRequest(url: url)
         request.httpMethod = fields == nil ? "GET" : "POST"
         request.setValue("Bearer " + connection.apiKey, forHTTPHeaderField: "Authorization")
         if let fields {

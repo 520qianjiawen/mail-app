@@ -2,7 +2,7 @@
 set -euo pipefail
 native_root="$(cd "$(dirname "$0")" && pwd)"
 project_root="$(dirname "$native_root")"
-native_version="0.4.72"
+native_version="0.4.74"
 native_output="$project_root/dist/$native_version"
 native_app="$native_output/Mail Lite.app"
 mkdir -p "$native_app/Contents/MacOS" "$native_app/Contents/Resources"
@@ -34,7 +34,7 @@ rm -f -- "$verified_output/icon-info.plist"
 codesign --force --sign - "$native_app"
 if [[ "${MAIL_LITE_SKIP_CHECKS:-0}" != "1" ]]; then
   codesign --verify --deep --strict "$native_app"
-  "$native_app/Contents/MacOS/Mail Lite" --self-test
+  bash "$native_root/test.sh"
 fi
 # After packaging and installation, run native/cleanup.py. Cleaning here can
 # remove the build copy before the DMG has been created.

@@ -31,6 +31,7 @@ struct InboxPage {
         config.timeoutIntervalForRequest = 20; config.timeoutIntervalForResource = 30
         session = URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
     }
+    deinit { session.invalidateAndCancel() }
     static func cookieHeader(_ cookies: [HTTPCookie], for url: URL) -> String {
         let host = url.host ?? "", path = url.path.isEmpty ? "/" : url.path
         return cookies.filter {

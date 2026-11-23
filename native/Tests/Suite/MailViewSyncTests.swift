@@ -60,6 +60,32 @@ import Foundation
 }
 
 @MainActor func runMailViewSyncTests(_ require: (Bool, String) -> Void) async {
+    // A fully fetched unread Inbox reconciles a stale counter, without deleting
+    // cached mail; a partial result cannot establish the total.
+    do {
+        let server = MailViewTestServer(), state = server.state(), a = state.accounts[0]
+        let old = server.message(a, id: "901")
+        state.start(); await server.settle(state)
+        state.messageStore[old.key] = old
+        var stale = state.sessions[a.id]!
+        stale.folders[0].unread = 1
+        state.adopt(stale, account: a)
+        state.scope = Scope(kind: .all, accountID: a.id); state.filter = .all
+        server.more = true; server.viewRows[a.id] = []
+        state.setFilter(.unread); await server.settle(state)
+        require(state.folderUnread(a.id, state.sessions[a.id]!.inbox!) == 1,
+                "partial unread query preserves previous counter")
+        server.more = false
+        state.setFilter(.all); state.setFilter(.unread); await server.settle(state)
+        require(state.folderUnread(a.id, state.sessions[a.id]!.inbox!) == 0 && state.rows.isEmpty,
+                "complete empty unread query clears stale badge")
+        require(state.messageStore[old.key] != nil, "counter reconciliation preserves cached mail")
+        server.viewRows[a.id] = [server.message(a, id: "902")]
+        state.setFilter(.all); state.setFilter(.unread); await server.settle(state)
+        require(state.folderUnread(a.id, state.sessions[a.id]!.inbox!) == 1 && state.rows.count == 1,
+                "complete unread query counts actual unread messages")
+        _ = state.shutdown()
+    }
     // Query replacement is not canonical/offline deletion, and global unfiltered
     // heads do not alter a successful empty filtered membership.
     do {

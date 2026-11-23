@@ -86,8 +86,9 @@ enum MailOfficialProtocol {
         guard Trust.numericID(accountID) != nil, [1, 3, 5].contains(priority),
               MailAddresses.validated(to)?.isEmpty == false,
               MailAddresses.validated(cc) != nil, MailAddresses.validated(bcc) != nil else { throw MailFailure.rejected }
+        let cleanHTML = html.replacingOccurrences(of: "\u{200B}", with: "")
         var fields = ["accountId": accountID, "fromAddress": from, "toAddress": to, "ccAddress": cc, "bccAddress": bcc,
-                      "subject": subject, "text": html, "plainText": try plainText(html),
+                      "subject": subject, "text": cleanHTML, "plainText": try plainText(cleanHTML),
                       "mailFormat": "2", "encoding": "UTF-8", "mode": "compose", "sendImm": "true",
                       "askReceipt": receipt ? "yes" : "no"]
         if priority != 3 { fields["priority"] = String(priority) }
@@ -227,20 +228,30 @@ enum MailOfficialProtocol {
               let doc = MailHTML.parsed(html),
               let root = doc.rootElement() else { throw MailFailure.response }
         let ignored: Set<String> = ["script", "style", "head", "noscript", "template"]
-        let blocks: Set<String> = ["p", "div", "tr", "blockquote", "pre", "li", "section"]
-        var pending: [(XMLNode, Int, Bool)] = [(root, 0, false)], parts: [String] = []
+        let blocks: Set<String> = ["p", "div", "tr", "blockquote", "pre", "li", "section", "h1", "h2", "h3", "h4", "h5", "h6"]
+        let cells: Set<String> = ["td", "th"]
+        var pending: [(XMLNode, Int, String?)] = [(root, 0, nil)], parts: [String] = []
         var count = 0
-        while let (node, depth, closing) = pending.popLast() {
-            if closing { parts.append("\n"); continue }
+        while let (node, depth, suffix) = pending.popLast() {
+            if let suffix { parts.append(suffix); continue }
             count += 1
             guard count <= MailBodyPolicy.maximumNodes, depth <= MailBodyPolicy.maximumDepth else { throw MailFailure.response }
-            if node.kind == .text { parts.append(node.stringValue ?? ""); continue }
+            if node.kind == .text {
+                let text = (node.stringValue ?? "").replacingOccurrences(of: "\u{200B}", with: "")
+                parts.append(text)
+                continue
+            }
             let tag = (node.name ?? "").lowercased()
             if ignored.contains(tag) { continue }
             if tag == "br" { parts.append("\n") }
-            if blocks.contains(tag) { pending.append((node, depth, true)) }
-            for child in (node.children ?? []).reversed() { pending.append((child, depth + 1, false)) }
+            if blocks.contains(tag) { pending.append((node, depth, "\n")) }
+            else if cells.contains(tag) { pending.append((node, depth, " ")) }
+            for child in (node.children ?? []).reversed() { pending.append((child, depth + 1, nil)) }
         }
-        return parts.joined()
+        let raw = parts.joined()
+            .replacingOccurrences(of: "[ \t]+\n", with: "\n", options: .regularExpression)
+            .replacingOccurrences(of: "\n{3,}", with: "\n\n", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw
     }
 }

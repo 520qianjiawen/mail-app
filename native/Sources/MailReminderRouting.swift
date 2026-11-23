@@ -14,6 +14,7 @@ import Foundation
     }
 }
 
+#if MAIL_LITE_TESTS
 @MainActor func runMailReminderRoutingTests(_ require: (Bool, String) -> Void) async {
     let state = AppState(fixture: true)
     defer { _ = state.shutdown() }
@@ -34,3 +35,4 @@ import Foundation
     state.accounts.removeAll { $0.id == account }
     require(!state.openMessageReminder(target.key), "notification for removed account does not open stale mail")
 }
+#endif

@@ -8,17 +8,21 @@ final class MailCache {
         let file = directory.appendingPathComponent("mail-cache.sqlite")
         guard sqlite3_open_v2(file.path,&database,SQLITE_OPEN_CREATE|SQLITE_OPEN_READWRITE|SQLITE_OPEN_FULLMUTEX,nil) == SQLITE_OK else { return }
         try? FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:file.path)
-        execute("PRAGMA journal_mode=DELETE"); execute("PRAGMA secure_delete=ON"); execute("PRAGMA busy_timeout=2000")
-        execute("CREATE TABLE IF NOT EXISTS inbox (key TEXT PRIMARY KEY, account TEXT NOT NULL, received REAL NOT NULL, payload BLOB NOT NULL)")
-        execute("CREATE INDEX IF NOT EXISTS inbox_date ON inbox(received DESC)")
-        execute("CREATE TABLE IF NOT EXISTS details (key TEXT PRIMARY KEY, updated REAL NOT NULL, payload BLOB NOT NULL)")
-        execute("CREATE TABLE IF NOT EXISTS offline_pins (key TEXT PRIMARY KEY)")
-        execute("CREATE TABLE IF NOT EXISTS catalogs (account TEXT PRIMARY KEY, payload BLOB NOT NULL)")
-        execute("CREATE TABLE IF NOT EXISTS source_ips (key TEXT PRIMARY KEY, account TEXT NOT NULL, updated REAL NOT NULL, payload BLOB NOT NULL)")
+        _ = execute("PRAGMA journal_mode=DELETE"); _ = execute("PRAGMA secure_delete=ON"); _ = execute("PRAGMA busy_timeout=2000")
+        _ = execute("CREATE TABLE IF NOT EXISTS inbox (key TEXT PRIMARY KEY, account TEXT NOT NULL, received REAL NOT NULL, payload BLOB NOT NULL)")
+        _ = execute("CREATE INDEX IF NOT EXISTS inbox_date ON inbox(received DESC)")
+        _ = execute("CREATE INDEX IF NOT EXISTS inbox_account ON inbox(account)")
+        _ = execute("CREATE TABLE IF NOT EXISTS details (key TEXT PRIMARY KEY, updated REAL NOT NULL, payload BLOB NOT NULL)")
+        _ = execute("CREATE TABLE IF NOT EXISTS offline_pins (key TEXT PRIMARY KEY)")
+        _ = execute("CREATE TABLE IF NOT EXISTS catalogs (account TEXT PRIMARY KEY, payload BLOB NOT NULL)")
+        _ = execute("CREATE TABLE IF NOT EXISTS source_ips (key TEXT PRIMARY KEY, account TEXT NOT NULL, updated REAL NOT NULL, payload BLOB NOT NULL)")
     }
     deinit { if let database { sqlite3_close(database) } }
     private let transient = unsafeBitCast(-1,to:sqlite3_destructor_type.self)
-    private func execute(_ sql:String) { sqlite3_exec(database,sql,nil,nil,nil) }
+    @discardableResult private func execute(_ sql:String) -> Bool {
+        guard let database else { return false }
+        return sqlite3_exec(database,sql,nil,nil,nil) == SQLITE_OK
+    }
     func messages(accounts:Set<String>) -> [MailMessage] {
         var statement:OpaquePointer?; guard sqlite3_prepare_v2(database,"SELECT payload FROM inbox ORDER BY received DESC",-1,&statement,nil) == SQLITE_OK else { return [] }; defer{sqlite3_finalize(statement)}
         var result:[MailMessage] = []
@@ -29,30 +33,44 @@ final class MailCache {
     }
     func store(_ messages:[MailMessage], account:String, replace:Bool,folderID:String? = nil) {
         let replaceKeys = replace && folderID != nil ? self.messages(accounts:[account]).filter{$0.folderID == folderID}.map{$0.key} : []
-        execute("BEGIN IMMEDIATE")
+        guard execute("BEGIN IMMEDIATE") else { return }
+        var ok = true
         if replace {
             if folderID != nil {
                 for key in replaceKeys {
-                    var statement:OpaquePointer?;sqlite3_prepare_v2(database,"DELETE FROM inbox WHERE key=?",-1,&statement,nil);sqlite3_bind_text(statement,1,key,-1,transient);sqlite3_step(statement);sqlite3_finalize(statement)
+                    var statement:OpaquePointer?
+                    guard sqlite3_prepare_v2(database,"DELETE FROM inbox WHERE key=?",-1,&statement,nil) == SQLITE_OK else { ok = false; break }
+                    defer { sqlite3_finalize(statement) }
+                    sqlite3_bind_text(statement,1,key,-1,transient)
+                    if sqlite3_step(statement) != SQLITE_DONE { ok = false; break }
                 }
-            }
-            else {
-                var statement:OpaquePointer?; sqlite3_prepare_v2(database,"DELETE FROM inbox WHERE account=?",-1,&statement,nil)
-                sqlite3_bind_text(statement,1,account,-1,transient); sqlite3_step(statement); sqlite3_finalize(statement)
+            } else {
+                var statement:OpaquePointer?
+                if sqlite3_prepare_v2(database,"DELETE FROM inbox WHERE account=?",-1,&statement,nil) == SQLITE_OK {
+                    defer { sqlite3_finalize(statement) }
+                    sqlite3_bind_text(statement,1,account,-1,transient)
+                    if sqlite3_step(statement) != SQLITE_DONE { ok = false }
+                } else { ok = false }
             }
         }
-        for message in messages {
-            guard let data = try? JSONEncoder().encode(message) else { continue }
-            var statement:OpaquePointer?; sqlite3_prepare_v2(database,"INSERT OR REPLACE INTO inbox VALUES(?,?,?,?)",-1,&statement,nil)
-            sqlite3_bind_text(statement,1,message.key,-1,transient); sqlite3_bind_text(statement,2,account,-1,transient); sqlite3_bind_double(statement,3,message.date.timeIntervalSince1970)
-            _ = data.withUnsafeBytes{sqlite3_bind_blob(statement,4,$0.baseAddress,Int32(data.count),transient)}
-            sqlite3_step(statement); sqlite3_finalize(statement)
-        }; execute("COMMIT")
+        if ok {
+            for message in messages {
+                guard let data = try? JSONEncoder().encode(message) else { continue }
+                var statement:OpaquePointer?
+                guard sqlite3_prepare_v2(database,"INSERT OR REPLACE INTO inbox VALUES(?,?,?,?)",-1,&statement,nil) == SQLITE_OK else { ok = false; break }
+                defer { sqlite3_finalize(statement) }
+                sqlite3_bind_text(statement,1,message.key,-1,transient); sqlite3_bind_text(statement,2,account,-1,transient); sqlite3_bind_double(statement,3,message.date.timeIntervalSince1970)
+                _ = data.withUnsafeBytes{sqlite3_bind_blob(statement,4,$0.baseAddress,Int32(data.count),transient)}
+                if sqlite3_step(statement) != SQLITE_DONE { ok = false; break }
+            }
+        }
+        if ok { _ = execute("COMMIT") } else { _ = execute("ROLLBACK") }
     }
     func removeMessage(_ key:String) {
-        for table in ["inbox","details","source_ips"] {
+        for table in ["inbox","details","source_ips","offline_pins"] {
             var s:OpaquePointer?;guard sqlite3_prepare_v2(database,"DELETE FROM \(table) WHERE key=?",-1,&s,nil)==SQLITE_OK else{continue}
-            sqlite3_bind_text(s,1,key,-1,transient);sqlite3_step(s);sqlite3_finalize(s)
+            defer { sqlite3_finalize(s) }
+            sqlite3_bind_text(s,1,key,-1,transient);sqlite3_step(s)
         }
     }
     func contexts(accounts:Set<String>)->[MailboxSession] {
@@ -69,15 +87,23 @@ final class MailCache {
         sqlite3_bind_text(s,1,context.accountID,-1,transient);_=data.withUnsafeBytes{sqlite3_bind_blob(s,2,$0.baseAddress,Int32(data.count),transient)};sqlite3_step(s)
     }
     func removeAccount(_ account:String) {
-        var sourceStatement: OpaquePointer?
-        if sqlite3_prepare_v2(database, "DELETE FROM source_ips WHERE account=?", -1, &sourceStatement, nil) == SQLITE_OK {
-            sqlite3_bind_text(sourceStatement, 1, account, -1, transient); sqlite3_step(sourceStatement)
+        let prefix = account + ":%"
+        guard execute("BEGIN IMMEDIATE") else { return }
+        func deleteWhere(_ sql: String, _ value: String) -> Bool {
+            var s: OpaquePointer?
+            guard sqlite3_prepare_v2(database, sql, -1, &s, nil) == SQLITE_OK else { return false }
+            defer { sqlite3_finalize(s) }
+            sqlite3_bind_text(s, 1, value, -1, transient)
+            return sqlite3_step(s) == SQLITE_DONE
         }
-        sqlite3_finalize(sourceStatement)
-        for message in messages(accounts:[account]) {removeMessage(message.key)}
-        var s:OpaquePointer?;sqlite3_prepare_v2(database,"DELETE FROM catalogs WHERE account=?",-1,&s,nil);sqlite3_bind_text(s,1,account,-1,transient);sqlite3_step(s);sqlite3_finalize(s)
+        let ok = deleteWhere("DELETE FROM source_ips WHERE account=?", account)
+            && deleteWhere("DELETE FROM inbox WHERE account=?", account)
+            && deleteWhere("DELETE FROM details WHERE key LIKE ?", prefix)
+            && deleteWhere("DELETE FROM offline_pins WHERE key LIKE ?", prefix)
+            && deleteWhere("DELETE FROM catalogs WHERE account=?", account)
+        if ok { _ = execute("COMMIT") } else { _ = execute("ROLLBACK") }
     }
-    func clearDetails() { execute("DELETE FROM details WHERE key NOT IN (SELECT key FROM offline_pins)") }
+    func clearDetails() { _ = execute("DELETE FROM details WHERE key NOT IN (SELECT key FROM offline_pins)") }
     @discardableResult func setPinned(_ key: String, _ pinned: Bool) -> Bool {
         var statement: OpaquePointer?
         let sql = pinned ? "INSERT OR IGNORE INTO offline_pins(key) VALUES(?)" : "DELETE FROM offline_pins WHERE key=?"
@@ -101,11 +127,13 @@ final class MailCache {
     func store(_ detail:MailDetail) {
         if let source = detail.sourceIP { storeSourceIP(source, for: detail.message) }
         guard let data = try? JSONEncoder().encode(detail) else { return }
-        var statement:OpaquePointer?; sqlite3_prepare_v2(database,"INSERT OR REPLACE INTO details VALUES(?,?,?)",-1,&statement,nil)
+        var statement:OpaquePointer?
+        guard sqlite3_prepare_v2(database,"INSERT OR REPLACE INTO details VALUES(?,?,?)",-1,&statement,nil) == SQLITE_OK else { return }
+        defer { sqlite3_finalize(statement) }
         sqlite3_bind_text(statement,1,detail.message.key,-1,transient); sqlite3_bind_double(statement,2,Date().timeIntervalSince1970)
         _ = data.withUnsafeBytes{sqlite3_bind_blob(statement,3,$0.baseAddress,Int32(data.count),transient)}
-        sqlite3_step(statement); sqlite3_finalize(statement)
-        execute("DELETE FROM details WHERE key NOT IN (SELECT key FROM offline_pins) AND key NOT IN (SELECT key FROM details WHERE key NOT IN (SELECT key FROM offline_pins) ORDER BY updated DESC LIMIT 200)")
+        guard sqlite3_step(statement) == SQLITE_DONE else { return }
+        _ = execute("DELETE FROM details WHERE key NOT IN (SELECT key FROM offline_pins) AND key NOT IN (SELECT key FROM details WHERE key NOT IN (SELECT key FROM offline_pins) ORDER BY updated DESC LIMIT 200)")
     }
 
     func sourceIP(_ message: MailMessage) -> MailSourceIP? {
@@ -133,7 +161,7 @@ final class MailCache {
         sqlite3_bind_text(statement, 2, message.accountID, -1, transient)
         sqlite3_bind_double(statement, 3, Date().timeIntervalSince1970)
         _ = data.withUnsafeBytes { sqlite3_bind_blob(statement, 4, $0.baseAddress, Int32(data.count), transient) }
-        sqlite3_step(statement)
-        execute("DELETE FROM source_ips WHERE key NOT IN (SELECT key FROM source_ips ORDER BY updated DESC LIMIT 10000)")
+        guard sqlite3_step(statement) == SQLITE_DONE else { return }
+        _ = execute("DELETE FROM source_ips WHERE key NOT IN (SELECT key FROM source_ips ORDER BY updated DESC LIMIT 10000)")
     }
 }
