@@ -19,7 +19,8 @@ final class AtlasWorkspace: ObservableObject {
     @Published private(set) var data = AtlasData() { didSet { revision &+= 1 } }
     @Published private(set) var revision: UInt64 = 0
     let reminders = AtlasReminders()
-    @Published var opened = false, inspector = false
+    @Published var opened = false
+    @Published var inspector = false
     @Published var page: Page = .inquiries
     @Published var intake: AtlasIntake?
     @Published var importing = false
@@ -27,7 +28,8 @@ final class AtlasWorkspace: ObservableObject {
     @Published var candidateDetails: [MailDetail] = []
     @Published private(set) var checkingCandidates = false
     @Published var inquiryID: UUID?
-    @Published var search = "", source = ""
+    @Published var search = ""
+    @Published var source = ""
     @Published var error: String?
     @Published private(set) var busy = false
     @Published private(set) var loaded = false
