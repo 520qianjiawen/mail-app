@@ -4,7 +4,7 @@ import Combine
 
 struct RootView: View {
     @ObservedObject var state: AppState
-    @State private var dragBase: CGFloat?
+    @State private var dragBase: Double?
 
     @StateObject private var atlas: AtlasWorkspace
     @MainActor init(state: AppState) {
@@ -115,8 +115,8 @@ struct RootView: View {
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
                         if dragBase == nil { dragBase = state.listWidth }
-                        let base = dragBase ?? state.listWidth
-                        state.listWidth = min(Metrics.listMax, max(Metrics.listMin, base + value.translation.width))
+                        let base: Double = dragBase ?? state.listWidth
+                        state.listWidth = min(Metrics.listMax, max(Metrics.listMin, base + Double(value.translation.width)))
                     }
                     .onEnded { _ in dragBase = nil; state.saveLayout() }
             )
