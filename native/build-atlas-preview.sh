@@ -3,6 +3,8 @@ set -euo pipefail
 [[ "$(uname -s)" == Darwin ]] || { echo '需要 macOS 和 Xcode 命令行工具。' >&2; exit 1; }
 native_root="$(cd "$(dirname "$0")" && pwd -P)"
 project_root="$(dirname "$native_root")"
+python="${MAIL_LITE_PYTHON:-python3}"
+command -v "$python" >/dev/null || { echo "找不到用于生成安装包元数据的 Python。" >&2; exit 1; }
 source "$native_root/release-version.sh"
 version="$(mail_release_version "$project_root")"
 arch="$(uname -m)"
@@ -22,7 +24,7 @@ CLANG_MODULE_CACHE_PATH="$stage/compiler-cache" xcrun swiftc -module-cache-path 
   "$native_root"/Sources/*.swift -o "$app/Contents/MacOS/Atlas Desk"
 cp "$project_root/assets/Mail_macOS.icns" "$app/Contents/Resources/MailLite.icns"
 cp "$project_root/assets/logo.png" "$app/Contents/Resources/MailLiteBrand.png"
-"${MAIL_LITE_PYTHON:-python3}" - "$app" "$version" <<'PY'
+"$python" - "$app" "$version" <<'PY'
 import plistlib, sys
 from pathlib import Path
 app, version = sys.argv[1:]
