@@ -121,7 +121,9 @@ struct AtlasDashboard: View {
     @State private var sidebar = true
     @State private var category = "全部询盘"
     @State private var stage: AtlasStage?
-    @State private var country = "", account = "", sort = "最新"
+    @State private var country = ""
+    @State private var account = ""
+    @State private var sort = "最新"
     @State private var index = 0
     @State private var now = Date()
     @State private var selectedContact: UUID?
