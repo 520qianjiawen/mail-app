@@ -3,12 +3,18 @@ import AppKit
 
 struct SidebarView: View {
     @ObservedObject var state: AppState
+    @ObservedObject var atlas: AtlasWorkspace
 
     var body: some View {
         VStack(spacing: 0) {
             header
             ScrollView(.vertical, showsIndicators: false) {
                 LazyVStack(alignment: .leading, spacing: 1) {
+                    SectionLabel(text: "Atlas CRM")
+                    SidebarRow(icon: "tray", title: "询盘管理", count: atlas.data.inquiries.filter { !$0.archived }.count,
+                               selected: false, tint: Palette.accent) { atlas.show(.inquiries) }
+                    SidebarRow(icon: "calendar", title: "跟进任务", count: atlas.data.dueTasks(now: Date()).count,
+                               selected: false, tint: Palette.accent) { atlas.show(.followups) }
                     SectionLabel(text: "邮箱")
                     smartRows
                     ForEach(state.accounts) { account in
@@ -53,7 +59,11 @@ struct SidebarView: View {
         VStack(spacing: 10) {
             HStack(spacing: 8) {
                 brandIcon
+                #if ATLAS_PREVIEW
+                Text("Atlas Desk").font(.system(size: 13, weight: .semibold))
+                #else
                 Text("Mail Lite").font(.system(size: 13, weight: .semibold))
+                #endif
                 Spacer()
                 Button { state.showSettings() } label: {
                     Image(systemName: "gearshape")

@@ -988,6 +988,10 @@ struct ReaderPane: View {
     }
 
     private func translateCurrentEmail(_ detail: MailDetail) {
+        #if ATLAS_PREVIEW
+        translationError = "Atlas Desk 测试版未连接外部翻译服务。"
+        return
+        #endif
         translationTask?.cancel()
         translationError = nil
         let source = translationSource

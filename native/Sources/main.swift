@@ -18,7 +18,12 @@ import UserNotifications
         }
         buildMenu()
         applyFallbackDockIconIfNeeded()
+        #if ATLAS_PREVIEW
+        state = AppState(fixture: true)
+        state.outboxSendHook = { _ in }
+        #else
         state = AppState(fixture: false)
+        #endif
         state.applySavedAppearance()
         let root = RootView(state: state)
         let host = NSHostingView(rootView: root)
@@ -26,7 +31,11 @@ import UserNotifications
                                                       height: max(680, state.preferences.value.height)),
                                   styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                                   backing: .buffered, defer: false)
+        #if ATLAS_PREVIEW
+        mainWindow.title = "Atlas Desk"
+        #else
         mainWindow.title = "Mail Lite"
+        #endif
         mainWindow.titleVisibility = .hidden
         mainWindow.titlebarAppearsTransparent = true
         mainWindow.isReleasedWhenClosed = false
@@ -74,7 +83,8 @@ import UserNotifications
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
         let reminder = notification.request.content.userInfo[MailReminderPolicy.userInfoKey] != nil
         let isTest = notification.request.identifier.hasPrefix("mail-test-")
-        completionHandler((reminder || isTest) ? [.banner, .sound] : [])
+        let atlas = notification.request.identifier.hasPrefix("atlas-crm-")
+        completionHandler((reminder || isTest || atlas) ? [.banner, .sound] : [])
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
@@ -271,9 +281,9 @@ import UserNotifications
     @objc private func closeReader() { state.closeReader() }
 }
 
-if MailMCPStdioBridge.runIfRequested() {
-    Darwin.exit(0)
-}
+#if !ATLAS_PREVIEW
+if MailMCPStdioBridge.runIfRequested() { Darwin.exit(0) }
+#endif
 
 MainActor.assumeIsolated {
     let app = NSApplication.shared

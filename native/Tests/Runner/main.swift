@@ -4,6 +4,24 @@ import Foundation
 MainActor.assumeIsolated {
     if CommandLine.arguments.contains("--self-test") || CommandLine.arguments.count == 1 {
         runSelfTests()
+    } else if CommandLine.arguments.contains("--atlas-test") {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+        Task { @MainActor in
+            var checks = 0, failures = 0
+            func atlasCheck(_ passed: Bool, _ label: String) {
+                checks += 1
+                if !passed { failures += 1; print("FAIL [Atlas]: \(label)") }
+            }
+            await runAtlasTests(atlasCheck)
+            runAtlasSignatureTests(atlasCheck)
+            runAtlasImportTests(atlasCheck)
+            await runAtlasQuoteDeliveryTests(atlasCheck)
+            await runAtlasSettingsTests(atlasCheck)
+            print("\(failures == 0 ? "PASS" : "FAIL"): \(checks) isolated Atlas checks (\(failures) failures).")
+            fflush(stdout); exit(failures == 0 ? 0 : 1)
+        }
+        app.run()
     } else if CommandLine.arguments.contains("--smtp-test") {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)

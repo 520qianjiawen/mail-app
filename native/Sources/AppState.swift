@@ -58,6 +58,35 @@ enum ListFilter: Int, CaseIterable, Identifiable {
     private var deliveryTask: Task<Void, Never>?
 
     @Published var accounts: [MailAccount]
+    @Published private(set) var atlasCandidates: [MailMessage] = []
+    private var atlasConfiguration = AtlasConfiguration()
+    private var atlasObserved: Set<String> = []
+    private var atlasLinked: Set<String> = []
+    func useAtlasConfiguration(_ configuration: AtlasConfiguration, linked: Set<String>) {
+        atlasConfiguration = configuration
+        atlasLinked = linked
+        atlasCandidates.removeAll { item in
+            linked.contains(item.key) || !configuration.allowsAutomatic(item.accountID, receivedAt: item.date)
+        }
+    }
+    private func observeAtlasCandidates(_ messages: [MailMessage], accountID: String) {
+        guard !fixture else { return }
+        let today = Date()
+        let observedNow = Set(messages.map(\.key))
+        let known = atlasObserved
+        atlasObserved.formUnion(observedNow)
+        if atlasObserved.count > 12000 { atlasObserved = observedNow.union(atlasCandidates.map(\.key)) }
+        let fresh = messages.filter { item in
+            guard !known.contains(item.key), !atlasLinked.contains(item.key),
+                  atlasConfiguration.allowsAutomatic(accountID, receivedAt: item.date, now: today)
+            else { return false }
+            let subject = item.subject.lowercased(), sender = item.sender.lowercased()
+            guard !["automatic reply", "auto-reply", "out of office", "delivery status", "undeliverable", "unsubscribe", "newsletter", "自动回复", "退信"].contains(where: { subject.contains($0) }),
+                  !["mailer-daemon","postmaster@"].contains(where: { sender.contains($0) }) else { return false }
+            return ["inquiry", "enquiry", "rfq", "quotation", "form submission", "new submission", "contact form", "询盘", "询价", "表单", "demande de devis", "anfrage", "solicitud de cotización", "견적", "استفسار"].contains { subject.contains($0) }
+        }
+        if !fresh.isEmpty { atlasCandidates = Array((atlasCandidates + fresh).suffix(60)) }
+    }
     @Published var scope = Scope()
     @Published var filter: ListFilter = .all
     @Published var rows: [MailMessage] = []
@@ -175,7 +204,12 @@ enum ListFilter: Int, CaseIterable, Identifiable {
         self.syncHooks = syncHooks
         let prefs: PreferenceFile
         if fixture {
+            #if ATLAS_PREVIEW
+            let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("Atlas Desk Preview", isDirectory: true)
+            #else
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent("mail-lite-fixture-\(UUID().uuidString)")
+            #endif
             prefs = PreferenceFile(directory: directory)
             prefs.value.accounts = [
                 .init(id: "fixture-work", name: "design@northwind.studio", region: "global"),
@@ -520,6 +554,7 @@ enum ListFilter: Int, CaseIterable, Identifiable {
                 let query = MailViewQuery(accountID: account.id, kind: "folder", identifier: inbox.id, filter: ListFilter.all.rawValue)
                 mergeObservation(head, account: account, query: query, replacing: true, serial: serial, headOnly: true)
                 accountErrors[account.id] = nil
+                observeAtlasCandidates(head.messages, accountID: account.id)
                 let newUnread = head.messages.filter { effectiveUnread($0) && !knownUnread.contains($0.key) }
                 if !fixture, !newUnread.isEmpty {
                     let unreadQuery = MailViewQuery(accountID: account.id, kind: "folder", identifier: inbox.id, filter: ListFilter.unread.rawValue)
@@ -2192,6 +2227,10 @@ enum ListFilter: Int, CaseIterable, Identifiable {
     // MARK: - Accounts
 
     func addAccount(name: String, region: Region) {
+        #if ATLAS_PREVIEW
+        status = "Atlas Desk 测试版只使用本地测试邮箱。"
+        return
+        #endif
         let account = MailAccount(id: UUID().uuidString.lowercased(),
                                   name: name.nonEmpty ?? "账号 \(accounts.count + 1)", region: region.id)
         accounts.append(account)
@@ -2213,6 +2252,10 @@ enum ListFilter: Int, CaseIterable, Identifiable {
     }
 
     func addIMAPSMTPAccount(name: String, config: IMAPSMTPConfig, password: String) {
+        #if ATLAS_PREVIEW
+        status = "Atlas Desk 测试版只使用本地测试邮箱。"
+        return
+        #endif
         let id = UUID().uuidString.lowercased()
         let cleanName = Trust.text(name, limit: 80).nonEmpty ?? config.email
         let account = MailAccount(id: id, name: cleanName, region: "imap", kind: .imapSmtp, imapSmtp: config)
@@ -2231,6 +2274,10 @@ enum ListFilter: Int, CaseIterable, Identifiable {
     }
 
     func updateIMAPSMTPAccount(_ account: MailAccount, name: String, config: IMAPSMTPConfig, password: String) {
+        #if ATLAS_PREVIEW
+        status = "Atlas Desk 测试版只使用本地测试邮箱。"
+        return
+        #endif
         guard let index = accounts.firstIndex(where: { $0.id == account.id }) else { return }
         guard let oldConfig = accounts[index].imapSmtp, oldConfig.sameIncomingMailbox(as: config) else {
             status = "登录邮箱或收件服务器已变更，请添加为新账号。旧邮件、草稿和待发送邮件不会迁移。"
@@ -2257,6 +2304,10 @@ enum ListFilter: Int, CaseIterable, Identifiable {
     }
 
     func addZohoOAuthAccount(initialRegion: Region = Region.all[0]) {
+        #if ATLAS_PREVIEW
+        status = "Atlas Desk 测试版只使用本地测试邮箱。"
+        return
+        #endif
         status = "正在打开 Zoho OAuth 登录窗口…"
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -2412,6 +2463,10 @@ enum ListFilter: Int, CaseIterable, Identifiable {
     }
 
     func removeAccount(_ account: MailAccount) {
+        #if ATLAS_PREVIEW
+        status = "Atlas Desk 测试版只使用本地测试邮箱。"
+        return
+        #endif
         if let message = accountRemovalBlocker(account) { status = message; return }
         guard !invalidatedAccounts.contains(account.id) else { return }
         invalidateAccount(account.id)
@@ -2748,6 +2803,51 @@ enum ListFilter: Int, CaseIterable, Identifiable {
         openCompose(draft)
     }
 
+    // Form-notification replies open a normal editable draft. They deliberately
+    // do not use provider reply-by-ID, or inherit the account's automatic Bcc.
+    func composeAtlasDraft(accountID: String, address: String, subject: String, body: String) -> Bool {
+        guard let checked = AtlasIntake.safeAddress(address),
+              let account = accounts.first(where: { $0.id == accountID }) else { return false }
+        let from = sessions[accountID]?.addresses.first ?? account.name
+        var draft = MailDraft(accountID: accountID, from: from, mode: ComposeMode.new.rawValue, source: nil,
+                              to: checked, subject: subject, body: body)
+        draft.trackingEnabled = false
+        openCompose(draft)
+        return true
+    }
+
+    func composeAtlasQuote(_ quote: AtlasQuote, pdf: Data, accountID: String, address: String, subject: String, body: String, source: MailDetail? = nil) throws {
+        guard quote.ready, let checked = AtlasIntake.safeAddress(address),
+              let account = accounts.first(where: { $0.id == accountID }) else { throw AtlasError.invalid }
+        let from = sessions[accountID]?.addresses.first ?? account.name
+        var draft = MailDraft(accountID: accountID, from: from, mode: ComposeMode.new.rawValue, source: nil,
+                              to: checked, subject: subject, body: body)
+        if let source, source.message.accountID == accountID {
+            draft.atlasReplyTo = MailAddresses.safeHeaderValue(source.rfcMessageID)
+            draft.atlasReferences = MailAddresses.safeHeaderValue(source.rfcReferences)
+        }
+        draft.trackingEnabled = false
+        draft.atlasQuote = try .init(quoteID: quote.id, revision: quote.revision(),
+                                     pdfDigest: AtlasQuoteAttachment.digest(pdf), filename: quote.pdfName, recipient: checked)
+        let temp = try draftStore.folder(draft.id).appendingPathComponent("quote-prepare", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let url = temp.appendingPathComponent(quote.pdfName)
+            try pdf.write(to: url, options: .atomic)
+            draft.files = [try draftStore.importFile(url, id: draft.id).path]
+            try FileManager.default.removeItem(at: temp)
+            try draftStore.save(draft)
+            draftsVersion += 1
+            openCompose(draft)
+        } catch {
+            try? draftStore.remove(draft.id)
+            throw error
+        }
+    }
+    func atlasQuoteReceipts() -> [AtlasQuoteReceipt] {
+        outboxStore.all().compactMap(\.verifiedAtlasQuoteReceipt)
+    }
+
     func composeReply(_ detail: MailDetail, mode: ComposeMode) {
         let key = detail.message.key
         guard !composeSourcePending.contains(key) else { return }
@@ -2954,6 +3054,10 @@ enum ListFilter: Int, CaseIterable, Identifiable {
     }
 
     func showSettings() {
+        #if ATLAS_PREVIEW
+        status = "Atlas Desk 测试版只使用本地测试邮箱。"
+        return
+        #endif
         if let existing = settingsController { existing.window.makeKeyAndOrderFront(nil); return }
         let controller = SettingsWindowController(state: self)
         settingsController = controller
@@ -3024,6 +3128,11 @@ enum ListFilter: Int, CaseIterable, Identifiable {
                                           body: MailHTML.plainText(item.html))
                 recovered.htmlBody = item.html
                 recovered.trackingEnabled = item.trackingEnabled
+                recovered.atlasQuote = item.atlasQuote
+                if item.atlasQuote != nil {
+                    recovered.atlasReplyTo = item.inReplyTo
+                    recovered.atlasReferences = item.referencesHeader
+                }
                 let files: [URL]
                 if unverifiedLegacyRecovery {
                     files = try outboxStore.legacyAttachmentsForDraftRecovery(id)
@@ -3107,11 +3216,18 @@ enum ListFilter: Int, CaseIterable, Identifiable {
                 attachmentFiles = try outboxStore.verifiedAttachments(item, legacyFiles: legacyFiles)
             }
             failureStage = "准备邮件"
+            item.atlasQuoteAttachmentVerified = nil
             if fixture, let hook = outboxSendHook {
                 guard outboxStore.update(id, { $0.postStarted = true }) else { throw MailFailure.response }
                 postStarted = true
+                for (file, snapshot) in attachmentFiles where item.atlasQuote != nil {
+                    let data = try outboxStore.readAttachment(file, snapshot: snapshot)
+                    if item.atlasQuote?.matches(filename: OutboxStore.attachmentName(file), data: data) == true {
+                        item.atlasQuoteAttachmentVerified = true
+                    }
+                }
                 try await hook(item)
-                finishAcknowledgedSend(item, context: sessions[item.accountID])
+                finishAcknowledgedSend(item, messageID: item.atlasQuote == nil ? nil : "fixture-\(item.id)", context: sessions[item.accountID])
                 return
             }
             // Validate the durable self-contained draft before any network IO.
@@ -3166,6 +3282,9 @@ enum ListFilter: Int, CaseIterable, Identifiable {
                 var fileParts: [OutgoingMIMEAttachment] = []
                 for (file, snapshot) in attachmentFiles {
                     let data = try outboxStore.readAttachment(file, snapshot: snapshot)
+                    if item.atlasQuote?.matches(filename: OutboxStore.attachmentName(file), data: data) == true {
+                        item.atlasQuoteAttachmentVerified = true
+                    }
                     let name = OutboxStore.attachmentName(file)
                     fileParts.append(OutgoingMIMEAttachment(name: name, mimeType: MIMECodec.mimeType(for: name), data: data, cid: nil))
                 }
@@ -3272,6 +3391,9 @@ enum ListFilter: Int, CaseIterable, Identifiable {
                 failureStage = "上传附件"
                 for (file, snapshot) in attachmentFiles {
                     let data = try outboxStore.readAttachment(file, snapshot: snapshot)
+                    if item.atlasQuote?.matches(filename: OutboxStore.attachmentName(file), data: data) == true {
+                        item.atlasQuoteAttachmentVerified = true
+                    }
                     let name = OutboxStore.attachmentName(file)
                     try checkSendContext()
                     uploadIndex += 1
@@ -3450,6 +3572,9 @@ enum ListFilter: Int, CaseIterable, Identifiable {
             failureStage = "上传附件"
             for (file, snapshot) in attachmentFiles {
                 let data = try outboxStore.readAttachment(file, snapshot: snapshot)
+                if item.atlasQuote?.matches(filename: OutboxStore.attachmentName(file), data: data) == true {
+                    item.atlasQuoteAttachmentVerified = true
+                }
                 let name = OutboxStore.attachmentName(file)
                 try checkSendContext()
                 let update = progress(name, bytes: Int64(data.count))
@@ -3579,6 +3704,7 @@ enum ListFilter: Int, CaseIterable, Identifiable {
             // one from queue creation or the time the user confirms delivery.
             if let context, context.accountID == item.accountID {
                 $0.sentAt = Date(); $0.sentRemoteID = context.remoteID; $0.sentOrigin = context.origin
+                $0.atlasQuoteAttachmentVerified = item.atlasQuoteAttachmentVerified
             }
         }) else {
             reloadOutbox(); status = "服务器已接收邮件，但本机状态保存失败。请勿重试，请先核对已发送邮件。"
@@ -3593,6 +3719,9 @@ enum ListFilter: Int, CaseIterable, Identifiable {
         sendAuthVerifiedAccounts.insert(item.accountID)
         sendAuthRequiredAccounts.remove(item.accountID)
         reloadOutbox(); draftsVersion += 1; status = "邮件已发送"
+        if item.atlasQuote != nil && context != nil {
+            NotificationCenter.default.post(name: .atlasQuoteAcknowledged, object: nil)
+        }
         return true
     }
 
@@ -3855,10 +3984,15 @@ enum ListFilter: Int, CaseIterable, Identifiable {
             foldersByAccount[account.id] = folders
             for item in 0..<26 {
                 let date = Date().addingTimeInterval(-Double(item) * 3600 - Double(index) * 900)
+                #if ATLAS_PREVIEW
+                let atlasSubject = item < 4 ? "Atlas 测试询盘（\(index + 1)-\(item + 1)）" : subjects[(item + index) % subjects.count]
+                #else
+                let atlasSubject = subjects[(item + index) % subjects.count]
+                #endif
                 let row: [String: Any] = [
                     "messageId": "\(1000 + item + index * 100)", "folderId": "500",
                     "receivedTime": String(Int(date.timeIntervalSince1970 * 1000)),
-                    "subject": subjects[(item + index) % subjects.count],
+                    "subject": atlasSubject,
                     "sender": senders[(item + index * 2) % senders.count],
                     "summary": "这是用于界面验收的本地测试正文，未连接真实邮箱。所有数据仅存在于本次运行的临时目录。",
                     "status": item < 5 ? "0" : "1", "hasAttachment": item % 4 == 0,
@@ -3888,6 +4022,28 @@ enum ListFilter: Int, CaseIterable, Identifiable {
     private func fixtureSession(_ account: MailAccount) -> MailboxSession? { sessions[account.id] }
 
     private func fixtureDetail(_ message: MailMessage) -> MailDetail {
+        #if ATLAS_PREVIEW
+        if message.subject.hasPrefix("Atlas 测试询盘"), let number = Int(message.id) {
+            let selector = number % 100
+            if selector == 3 {
+                return MailDetail(message: message, from: "Jordan Reed <jordan@northfield.example>",
+                    to: "sales@inbox.example", cc: "", replyTo: "", html: """
+                    <p>Could you send information on an HDPE pipe shredder, 300 kg/h?</p>
+                    <p>Best regards,<br>Jordan Reed | Plant Technical Manager<br>Northfield Equipment, Inc.<br>
+                    Work Cell: +1 (202) 555-0132<br>www.northfield.example</p>
+                    """, attachments: [], inline: [])
+            }
+            let site = ["rumtoo.com", "energycle.com", "recyclemachine.net"][selector % 3]
+            let contents = [
+                "Name: Lina Park", "Company: Northfield Materials", "Email: lina@buyer.example",
+                "Subject: PET bottle pre-washer", "Your message: We need a single pre-washer for PET bottles, 500 kg/h.",
+                "This form submitted at: https://www.\(site)/contact/"
+            ].map { "<p>\($0)</p>" }.joined()
+            return MailDetail(message: message, from: "Website Forms <no-reply@forms.example>",
+                              to: "sales@inbox.example", cc: "", replyTo: "lina@buyer.example", html: contents,
+                              attachments: [], inline: [])
+        }
+        #endif
         let html = """
         <p>你好，</p><p>这是一封用于界面验证的本地邮件，正文来自内置夹具，不包含任何真实邮件内容。</p>
         <p>新的阅读器使用独立、禁脚本的 WebKit 文档渲染白名单 HTML，外部图片需要显式加载。</p>

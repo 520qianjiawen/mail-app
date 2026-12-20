@@ -344,6 +344,10 @@ enum ComposeMode: String { case new, reply, replyAll, forward, edit }
 
     func send(schedule: Bool = false, archiveOriginal: Bool = false) {
         guard canSend else { return }
+        if schedule && draft.atlasQuote != nil {
+            status = "报价邮件需要由你直接点击发送，不能定时发送。"
+            return
+        }
         commitPendingRecipients()
         if trackingEnabled && !state.tracking.connected {
             status = "请先配置自己的追踪服务，或关闭邮件追踪后发送。"
@@ -367,6 +371,7 @@ enum ComposeMode: String { case new, reply, replyAll, forward, edit }
             bcc: blind.joined(separator: ","), subject: subject.trimmed)
         captured.cloudDraftIDs = Array(Set((draft.cloudID.map { [$0] } ?? []) + (draft.obsoleteCloudIDs ?? [])))
         captured.draftID = draft.id
+        captured.atlasQuote = draft.atlasQuote
         if mode == .edit, draft.cloudID != nil { captured.serverDraft = draft.source?.message }
         captured.receipt = receipt
         captured.trackingEnabled = trackingEnabled
@@ -377,6 +382,10 @@ enum ComposeMode: String { case new, reply, replyAll, forward, edit }
             captured.replySource = draft.source?.message
             captured.inReplyTo = draft.source?.rfcMessageID
             captured.referencesHeader = draft.source?.rfcReferences
+        }
+        if draft.atlasQuote != nil {
+            captured.inReplyTo = draft.atlasReplyTo
+            captured.referencesHeader = draft.atlasReferences
         }
         captured.archiveAfterSend = archiveOriginal ? draft.source?.message : nil
         captured.scheduledAt = schedule ? (scheduledAt ?? Date().addingTimeInterval(3600)) : nil
