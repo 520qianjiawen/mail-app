@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import PDFKit
+import CoreText
 import UniformTypeIdentifiers
 
 struct AtlasQuotesView: View {
@@ -228,21 +229,35 @@ enum AtlasPDF {
             context.endPDFPage()
         }
         func write(_ full: String, attrs: [NSAttributedString.Key:Any]) {
-            // Use AppKit's text layout to paginate at rendered line boundaries.
-            let attributed = NSAttributedString(string: full + "\n", attributes: attrs)
-            let storage = NSTextStorage(attributedString: attributed)
-            let layout = NSLayoutManager()
-            storage.addLayoutManager(layout)
-            let container = NSTextContainer(containerSize: CGSize(width: width, height: CGFloat.greatestFiniteMagnitude))
-            container.lineFragmentPadding = 0
-            layout.addTextContainer(container)
-            let glyphs = layout.glyphRange(for: container)
-            layout.enumerateLineFragments(forGlyphRange: glyphs) { _, used, _, glyphs, _ in
-                let height = ceil(used.height)
-                if y + height > 792 { end(); begin() }
-                let origin = CGPoint(x: 44, y: y - used.minY)
-                layout.drawGlyphs(forGlyphRange: glyphs, at: origin)
-                y += height
+            // Create each line with the same typesetter that draws it into the PDF
+            // so page breaks preserve the original glyphs and selectable text.
+            var lineAttrs = attrs
+            lineAttrs.removeValue(forKey: .foregroundColor)
+            lineAttrs[NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String)] = true
+            for paragraphText in full.components(separatedBy: .newlines) {
+                let attributed = NSAttributedString(string: paragraphText.isEmpty ? " " : paragraphText, attributes: lineAttrs)
+                let source = attributed.string as NSString
+                let typesetter = CTTypesetterCreateWithAttributedString(attributed as CFAttributedString)
+                var index = 0
+                while index < source.length {
+                    let suggested = CTTypesetterSuggestLineBreak(typesetter, index, Double(width))
+                    let length = suggested > 0 ? suggested : source.rangeOfComposedCharacterSequence(at: index).length
+                    let line = CTTypesetterCreateLine(typesetter, CFRange(location: index, length: length))
+                    var ascent: CGFloat = 0, descent: CGFloat = 0, leading: CGFloat = 0
+                    CTLineGetTypographicBounds(line, &ascent, &descent, &leading)
+                    let height = max(14, ceil(ascent + descent + max(0, leading)))
+                    if y + height > 792 { end(); begin() }
+                    context.saveGState()
+                    context.translateBy(x: 44, y: y + ceil(ascent))
+                    context.scaleBy(x: 1, y: -1)
+                    context.setFillColor(NSColor.black.cgColor)
+                    context.textMatrix = .identity
+                    context.textPosition = .zero
+                    CTLineDraw(line, context)
+                    context.restoreGState()
+                    y += height
+                    index += length
+                }
             }
             y += 7
         }
