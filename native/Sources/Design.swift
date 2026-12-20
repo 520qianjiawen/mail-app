@@ -4,8 +4,16 @@ import AppKit
 /// Visual language for Mail Lite 0.4 "Aurora": airy spacing, soft surfaces,
 /// one accent, deterministic avatar colors, no chrome noise.
 enum Palette {
-    static let accent = Color(red: 0.34, green: 0.40, blue: 0.98)
-    static let accentDeep = Color(red: 0.24, green: 0.28, blue: 0.86)
+    // Use a lighter foreground accent in dark mode, but keep white-on-purple
+    // controls on the deeper brand fill in both appearances.
+    static let accent = Color(nsColor: NSColor(name: nil) { appearance in
+        if appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua {
+            return NSColor(srgbRed: 0.78, green: 0.71, blue: 0.94, alpha: 1)
+        }
+        return NSColor(srgbRed: 89.0 / 255, green: 73.0 / 255, blue: 136.0 / 255, alpha: 1)
+    })
+    static let brandFill = label("#594988")
+    private static let accentDeep = label("#343064")
     static let mint = Color(red: 0.16, green: 0.71, blue: 0.55)
     static let amber = Color(red: 0.95, green: 0.62, blue: 0.16)
     static let orange = Color(red: 0.96, green: 0.55, blue: 0.26)
@@ -13,7 +21,7 @@ enum Palette {
     static let sky = Color(red: 0.18, green: 0.62, blue: 0.87)
 
     static var accentGradient: LinearGradient {
-        LinearGradient(colors: [accent, accentDeep], startPoint: .topLeading, endPoint: .bottomTrailing)
+        LinearGradient(colors: [brandFill, accentDeep], startPoint: .topLeading, endPoint: .bottomTrailing)
     }
 
     static let avatarColors: [Color] = [
@@ -108,7 +116,7 @@ struct Avatar: View {
 
 struct Badge: View {
     let count: Int
-    var tint: Color = Palette.accent
+    var tint: Color = Palette.brandFill
     var body: some View {
         if count > 0 {
             Text(count > 999 ? "999+" : "\(count)")
@@ -155,7 +163,7 @@ struct FilterChip: View {
                     Text("\(count)")
                         .font(.system(size: 9, weight: .semibold, design: .rounded))
                         .padding(.horizontal, 4.5).padding(.vertical, 1)
-                        .background(Capsule().fill(active ? Palette.accent : Palette.secondaryText.opacity(0.2)))
+                        .background(Capsule().fill(active ? Palette.brandFill : Palette.secondaryText.opacity(0.2)))
                         .foregroundStyle(active ? .white : Palette.secondaryText)
                 }
             }

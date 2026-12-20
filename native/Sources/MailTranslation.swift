@@ -978,7 +978,7 @@ struct MailTranslationBar: View {
                             .foregroundStyle(Color.white)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 4)
-                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Palette.accent))
+                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Palette.brandFill))
                     }
                     .buttonStyle(.plain)
                 }

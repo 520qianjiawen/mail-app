@@ -11,21 +11,10 @@ mkdir -p "$native_app/Contents/MacOS" "$native_app/Contents/Resources"
 xcrun swiftc -swift-version 5 -O -target arm64-apple-macosx14.0 \
   -framework AppKit -framework WebKit -framework CryptoKit -framework Security -framework ImageIO -framework PDFKit -framework Quartz -framework SwiftUI -framework UserNotifications -framework Network -lsqlite3 \
   "$native_root"/Sources/*.swift -o "$native_app/Contents/MacOS/Mail Lite"
+# Use one icon source so macOS cannot select a stale asset catalog.
+rm -f -- "$native_app/Contents/Resources/Assets.car" "$native_app/Contents/Resources/Mail_macOS.icns"
 cp "$project_root/assets/Mail_macOS.icns" "$native_app/Contents/Resources/MailLite.icns"
-if xcrun --find actool >/dev/null 2>&1; then
-  xcrun actool "$project_root/assets/Mail_macOS.icon" --compile "$native_app/Contents/Resources" \
-    --platform macosx --minimum-deployment-target 14.0 --app-icon Mail_macOS \
-    --output-partial-info-plist "$native_output/icon-info.plist" >/dev/null
-elif [[ -f "$project_root/assets/Assets.car" ]]; then
-  cp "$project_root/assets/Assets.car" "$native_app/Contents/Resources/Assets.car"
-else
-  prev_assets="$(find "$project_root/dist" -maxdepth 5 -name Assets.car -path '*/Mail Lite.app/Contents/Resources/Assets.car' 2>/dev/null | sort -V | tail -n 1)"
-  if [[ -n "$prev_assets" && -f "$prev_assets" ]]; then
-    prev_res="$(dirname "$prev_assets")"
-    cp "$prev_res/Assets.car" "$native_app/Contents/Resources/Assets.car"
-    [[ -f "$prev_res/Mail_macOS.icns" ]] && cp "$prev_res/Mail_macOS.icns" "$native_app/Contents/Resources/Mail_macOS.icns"
-  fi
-fi
+cp "$project_root/assets/logo.png" "$native_app/Contents/Resources/MailLiteBrand.png"
 "$python" - "$native_app" "$native_version" <<'PY'
 import sys, plistlib
 from pathlib import Path
@@ -39,8 +28,6 @@ info = {
     'NSPrincipalClass': 'NSApplication', 'LSApplicationCategoryType': 'public.app-category.productivity',
     'NSHumanReadableCopyright': 'Personal mail client - independent of Zoho',
 }
-if (app / 'Contents/Resources/Assets.car').is_file():
-    info['CFBundleIconName'] = 'Mail_macOS'
 with (app/'Contents/Info.plist').open('wb') as f: plistlib.dump(info,f)
 PY
 verified_output="$(cd "$native_output" && pwd -P)"

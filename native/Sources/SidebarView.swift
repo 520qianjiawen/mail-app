@@ -31,14 +31,28 @@ struct SidebarView: View {
         .overlay(alignment: .trailing) { Rectangle().fill(Palette.hairline).frame(width: 0.5) }
     }
 
+    private static let brandImage: NSImage? = Bundle.main
+        .url(forResource: "MailLiteBrand", withExtension: "png")
+        .flatMap { NSImage(contentsOf: $0) }
+
+    private var brandIcon: some View {
+        Group {
+            if let image = Self.brandImage {
+                Image(nsImage: image).resizable().interpolation(.high).scaledToFit()
+            } else {
+                Image(systemName: "envelope.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Palette.accent)
+            }
+        }
+        .frame(width: 24, height: 24)
+        .accessibilityHidden(true)
+    }
+
     private var header: some View {
         VStack(spacing: 10) {
             HStack(spacing: 8) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Palette.accentGradient)
-                    Image(systemName: "envelope.fill").font(.system(size: 11, weight: .semibold)).foregroundStyle(.white)
-                }
-                .frame(width: 22, height: 22)
+                brandIcon
                 Text("Mail Lite").font(.system(size: 13, weight: .semibold))
                 Spacer()
                 Button { state.showSettings() } label: {
@@ -432,7 +446,7 @@ struct SidebarRow: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer(minLength: 4)
-                Badge(count: count, tint: selected ? Palette.accent : Palette.secondaryText.opacity(0.6))
+                Badge(count: count, tint: selected ? Palette.brandFill : Palette.secondaryText.opacity(0.6))
             }
             .padding(.horizontal, 10).padding(.vertical, 5)
             .padding(.leading, indent)
