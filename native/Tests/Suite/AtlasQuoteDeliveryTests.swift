@@ -29,7 +29,7 @@ func runAtlasQuoteDeliveryTests(_ check: (Bool, String) -> Void) async {
         let long = Array(repeating: "配置与规格 Detailed specification 产能 500 kg/h", count: 65).joined(separator: "\n")
         quote.lines = [
             .init(equipment: "预洗机", specification: long, quantity: 2, unitPrice: Decimal(string: "1250.50")!),
-            .init(equipment: "选配", specification: "FINAL_OPTION", unitPrice: 300)
+            .init(equipment: "选配", specification: "Final option includes spare blades", unitPrice: 300)
         ]
         try model.saveQuote(quote)
         let pdf = try AtlasPDF.make(quote)
@@ -37,13 +37,15 @@ func runAtlasQuoteDeliveryTests(_ check: (Bool, String) -> Void) async {
             check(document.pageCount >= 2, "long quote specs span multiple PDF pages")
             let pages = (0..<document.pageCount).compactMap { document.page(at: $0)?.string }
             check(pages.count == document.pageCount && pages.allSatisfy { $0.contains(quote.number) }, "quote identifier is printed on all pages")
-            let foundFinalRow = pages.contains(where: { $0.contains("FINAL_OPTION") })
-            if !foundFinalRow {
-                for (index, content) in pages.enumerated() {
-                    print("Atlas PDF fixture extract page \(index + 1)/\(pages.count): \(String(reflecting: String(content.suffix(460))))")
-                }
-            }
-            check(foundFinalRow, "final row survives pagination")
+            // PDFKit extracts an underscore on its own baseline. Check a real
+            // customer-facing specification and count every long-row line.
+            let normalize: (String) -> String = { $0.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ") }
+            let normalizedPages = pages.map(normalize)
+            let finalPage = normalizedPages.last ?? ""
+            check(finalPage.contains("Final option includes spare blades"), "final row survives pagination")
+            check(normalizedPages.joined(separator: " ").components(separatedBy: "Detailed specification").count - 1 == 65,
+                  "every specification line survives pagination")
+            check(finalPage.contains(normalize(quote.formatted(quote.total))), "quote total appears on final page")
         } else { check(false, "native quote renderer returns a readable PDF") }
         let attachment = AtlasQuoteAttachment(quoteID: quote.id, revision: try quote.revision(), pdfDigest: AtlasQuoteAttachment.digest(pdf),
                                               filename: quote.pdfName, recipient: recipient)
