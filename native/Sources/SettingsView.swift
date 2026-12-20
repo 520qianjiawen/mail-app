@@ -155,7 +155,7 @@ struct SettingsView: View {
 
     private var accounts: some View {
         VStack(alignment: .leading, spacing: 14) {
-            sectionTitle("账号", detail: "支持通用 IMAP / SMTP 邮箱（密码存入 macOS 钥匙串）与 Zoho 独立会话账号；移除账号只清理本机数据。")
+            sectionTitle("账号", detail: "支持通用 IMAP / SMTP 邮箱（密码存入本机加密凭据库）与 Zoho 独立会话账号；移除账号只清理本机数据。")
             ForEach(state.accounts) { account in
                 HStack(spacing: 12) {
                     Avatar(text: account.name, size: 34)
@@ -246,8 +246,11 @@ struct SettingsView: View {
                     }
                     HStack(spacing: 10) {
                         Button("保存") {
-                            ZohoOAuthAppConfig.saveOverride(clientID: oauthClientID, clientSecret: oauthClientSecret)
-                            oauthConfigNotice = ZohoOAuthAppConfig.isConfigured ? "已保存 Zoho OAuth 应用凭据" : "已清除自定义凭据"
+                            if ZohoOAuthAppConfig.saveOverride(clientID: oauthClientID, clientSecret: oauthClientSecret) {
+                                oauthConfigNotice = ZohoOAuthAppConfig.isConfigured ? "已保存 Zoho OAuth 应用凭据" : "已清除自定义凭据"
+                            } else {
+                                oauthConfigNotice = "保存失败。请同时填写 Client ID 和 Client Secret，或检查本机凭据库。"
+                            }
                         }
                         .buttonStyle(GhostButtonStyle(tint: Palette.accent))
                         if let notice = oauthConfigNotice {
@@ -571,7 +574,7 @@ struct SettingsView: View {
                     }.buttonStyle(GhostButtonStyle())
                 }
             }
-            Text("清除登录状态请使用各账号的“重新登录/移除”，或在 Finder 中删除 Native 目录。")
+            Text("清除本机登录状态请移除账号。此操作不会撤销服务器端的授权；如需撤销，请在服务商账号的安全设置中操作。")
                 .font(.system(size: 10.5)).foregroundStyle(Palette.tertiaryText)
         }
     }
@@ -663,7 +666,13 @@ struct SettingsView: View {
     private func remove(_ account: MailAccount) {
         let alert = NSAlert()
         alert.messageText = "移除 \(account.name)？"
-        alert.informativeText = "清除本机登录状态与缓存，服务器邮件不受影响。"
+        if let blocker = state.accountRemovalBlocker(account) {
+            alert.informativeText = blocker
+            alert.addButton(withTitle: "好")
+            alert.runModal()
+            return
+        }
+        alert.informativeText = "清除本机登录状态与缓存，不删除服务器邮件。若仍有草稿或待发邮件，需要先处理。"
         alert.addButton(withTitle: "移除"); alert.addButton(withTitle: "取消")
         if alert.runModal() == .alertFirstButtonReturn { state.removeAccount(account) }
     }

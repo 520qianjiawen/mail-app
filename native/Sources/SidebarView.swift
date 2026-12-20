@@ -397,7 +397,13 @@ struct SidebarView: View {
     private func confirmRemove(_ account: MailAccount) {
         let alert = NSAlert()
         alert.messageText = "移除账号 \(account.name)？"
-        alert.informativeText = "将清除本机保存的登录状态、缓存和草稿索引；服务器上的邮件不受影响。"
+        if let blocker = state.accountRemovalBlocker(account) {
+            alert.informativeText = blocker
+            alert.addButton(withTitle: "好")
+            alert.runModal()
+            return
+        }
+        alert.informativeText = "清除本机登录状态与缓存，不删除服务器邮件。若仍有草稿或待发邮件，需要先处理。"
         alert.addButton(withTitle: "移除"); alert.addButton(withTitle: "取消")
         if alert.runModal() == .alertFirstButtonReturn { state.removeAccount(account) }
     }

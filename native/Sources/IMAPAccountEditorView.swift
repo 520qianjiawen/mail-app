@@ -79,7 +79,7 @@ struct IMAPAccountEditorView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(existingAccount == nil ? "添加通用邮箱（IMAP / SMTP）" : "编辑 IMAP / SMTP 账号")
                         .font(.system(size: 15, weight: .semibold))
-                    Text("密码将安全保存在 macOS 钥匙串中；默认阻止远程图片与追踪像素。")
+                    Text("密码保存在此 Mac 上的加密凭据库中；默认阻止远程图片与追踪像素。")
                         .font(.system(size: 11))
                         .foregroundStyle(Palette.secondaryText)
                 }
@@ -274,6 +274,11 @@ struct IMAPAccountEditorView: View {
                 Button(existingAccount == nil ? "添加并同步" : "保存设置") {
                     let cfg = builtConfig
                     let name = accountName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? cfg.email : accountName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let old = existingAccount?.imapSmtp, !old.sameIncomingMailbox(as: cfg) {
+                        testSucceeded = false
+                        testStatus = "登录邮箱或收件服务器已变更。请取消后添加为新账号，以保留此账号的邮件和草稿。"
+                        return
+                    }
                     onSave(name, cfg, password)
                 }
                 .buttonStyle(PrimaryButtonStyle())

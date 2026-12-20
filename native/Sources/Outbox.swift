@@ -1,6 +1,40 @@
 import Foundation
 import Darwin
 
+struct OutboxAttachment: Codable, Equatable, Sendable {
+    let storedName: String
+    let byteCount: Int
+}
+
+enum OutboxAttachmentError: LocalizedError {
+    case unavailable
+    var errorDescription: String? { "无法核对发件箱中的附件，邮件未发送。请恢复草稿并重新添加附件。" }
+}
+
+enum OutboxOAuthRoute {
+    case new, reply(String), forward(String)
+
+    /// One submission per user attempt. A transport error or malformed
+    /// acknowledgement can follow delivery and must never select a new route.
+    func submit(_ body: [String: Any], to addresses: [String],
+                using send: ([String: Any], String?) async throws -> String) async throws -> String {
+        var payload = body
+        let messageID: String?
+        switch self {
+        case .new:
+            messageID = nil
+        case .reply(let id):
+            messageID = id
+            payload["action"] = "reply"
+        case .forward(let id):
+            messageID = id
+            payload["action"] = "forward"
+            payload["forwardAddress"] = addresses.joined(separator: ",")
+        }
+        return try await send(payload, messageID)
+    }
+}
+
 /// A durable outbox entry. It is written before any network request so an
 /// interrupted send can be reconciled instead of silently repeated.
 struct OutboxItem: Codable, Identifiable, Sendable {
@@ -30,6 +64,8 @@ struct OutboxItem: Codable, Identifiable, Sendable {
     var forwardOf: MailMessage? = nil
     var archiveAfterSend: MailMessage? = nil
     var forwardAttachmentIDs: [String] = []
+    // nil identifies jobs saved before attachment manifests were introduced.
+    var attachmentManifest: [OutboxAttachment]? = nil
     var receipt: Bool = false
     var trackingEnabled: Bool? = nil
     var priority: Int = 3
@@ -43,6 +79,23 @@ struct OutboxItem: Codable, Identifiable, Sendable {
     var sendDiagnostic: MailSendDiagnostic? = nil
     var attempts: Int = 0
     var label: String = ""
+
+    /// Provider IDs are valid only in the original account. RFC reply headers
+    /// can travel with a reply sent from a different account.
+    func providerReplyID(in context: MailboxSession) -> String? {
+        guard let source = replySource, let id = Trust.numericID(replyToMessageID),
+              source.id == id, source.accountID == accountID,
+              source.accountID == context.accountID, source.remoteID == context.remoteID,
+              source.origin == context.origin else { return nil }
+        return id
+    }
+
+    func providerForwardID(in context: MailboxSession) -> String? {
+        guard replyToMessageID == nil, let source = forwardOf, source.accountID == accountID,
+              source.accountID == context.accountID, source.remoteID == context.remoteID,
+              source.origin == context.origin else { return nil }
+        return Trust.numericID(source.id)
+    }
 }
 
 final class OutboxStore {
@@ -63,12 +116,19 @@ final class OutboxStore {
             do { items = try JSONDecoder().decode([OutboxItem].self, from: Data(contentsOf: file)) }
             catch { unreadable = true; persistenceError = "发件箱无法读取，已暂停发送，请保留本机数据后检查。" }
         }
-        var recovered = items
-        for i in recovered.indices where recovered[i].state == "sending" {
-            recovered[i].state = "uncertain"
-            recovered[i].error = "上次发送被中断，请先在已发送邮件中核对，避免重复发送。"
+        if items.contains(where: { $0.state == "sending" }) {
+            var recovered = items
+            for i in recovered.indices where recovered[i].state == "sending" {
+                if recovered[i].postStarted == false {
+                    recovered[i].state = "failed"
+                    recovered[i].error = "上次发送在提交前中断，邮件未发送，可以重试。"
+                } else {
+                    recovered[i].state = "uncertain"
+                    recovered[i].error = "上次发送被中断，请先在已发送邮件中核对，避免重复发送。"
+                }
+            }
+            _ = commit(recovered)
         }
-        if recovered.contains(where: { $0.state == "uncertain" }) { _ = commit(recovered) }
     }
 
     func all() -> [OutboxItem] { lock.lock(); defer { lock.unlock() }; return items }
@@ -143,6 +203,76 @@ final class OutboxStore {
         let directory = folder(id).appendingPathComponent("attachments", isDirectory: true)
         let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
         return names.sorted().map { directory.appendingPathComponent($0) }
+    }
+
+    func attachmentSnapshot(_ url: URL) throws -> OutboxAttachment {
+        let values = try URL(fileURLWithPath: url.path).resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+        guard values.isRegularFile == true, values.isSymbolicLink != true,
+              let size = values.fileSize, (0...25 * 1024 * 1024).contains(size) else {
+            throw OutboxAttachmentError.unavailable
+        }
+        return OutboxAttachment(storedName: url.lastPathComponent, byteCount: size)
+    }
+
+    /// Legacy jobs lacked a manifest. This is for cancelling and recovering an
+    /// editable draft only; a recovered job still requires a new user send.
+    func legacyAttachmentsForDraftRecovery(_ id: String) throws -> [URL] {
+        guard UUID(uuidString: id) != nil else { throw OutboxAttachmentError.unavailable }
+        let root = folder(id).appendingPathComponent("attachments", isDirectory: true)
+        do {
+            let files = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+            let expected = directory.resolvingSymlinksInPath().appendingPathComponent(id)
+                .appendingPathComponent("attachments").path
+            guard root.resolvingSymlinksInPath().path == expected else { throw OutboxAttachmentError.unavailable }
+            for file in files { _ = try attachmentSnapshot(file) }
+            return files.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        } catch let missing as CocoaError where missing.code == .fileReadNoSuchFile || missing.code == .fileNoSuchFile {
+            return []
+        }
+    }
+
+    func verifiedAttachments(_ item: OutboxItem, legacyFiles: [String]?) throws -> [(url: URL, snapshot: OutboxAttachment)] {
+        guard UUID(uuidString: item.id) != nil else { throw OutboxAttachmentError.unavailable }
+        let root = folder(item.id).appendingPathComponent("attachments", isDirectory: true)
+        do {
+            let snapshots: [OutboxAttachment]
+            if let manifest = item.attachmentManifest {
+                snapshots = manifest
+            } else {
+                // Reconcile older jobs against the original draft rather than
+                // interpreting a partial directory listing as a full copy.
+                guard let legacyFiles else { throw OutboxAttachmentError.unavailable }
+                if legacyFiles.isEmpty { return [] }
+                let files = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+                guard files.map(Self.attachmentName).sorted() == legacyFiles.sorted() else {
+                    throw OutboxAttachmentError.unavailable
+                }
+                snapshots = try files.map(attachmentSnapshot).sorted { $0.storedName < $1.storedName }
+            }
+            guard Set(snapshots.map(\.storedName)).count == snapshots.count else { throw OutboxAttachmentError.unavailable }
+            if !snapshots.isEmpty {
+                let expected = directory.resolvingSymlinksInPath().appendingPathComponent(item.id)
+                    .appendingPathComponent("attachments").path
+                guard root.resolvingSymlinksInPath().path == expected else { throw OutboxAttachmentError.unavailable }
+            }
+            return try snapshots.map { snapshot in
+                let name = snapshot.storedName
+                guard !name.isEmpty, name != ".", name != "..", !name.contains("/"),
+                      !name.contains("\u{0}") else { throw OutboxAttachmentError.unavailable }
+                let url = root.appendingPathComponent(name)
+                guard try attachmentSnapshot(url) == snapshot else { throw OutboxAttachmentError.unavailable }
+                return (url, snapshot)
+            }
+        } catch { throw OutboxAttachmentError.unavailable }
+    }
+
+    func readAttachment(_ url: URL, snapshot: OutboxAttachment) throws -> Data {
+        do {
+            guard try attachmentSnapshot(url) == snapshot else { throw OutboxAttachmentError.unavailable }
+            let data = try Data(contentsOf: url)
+            guard data.count == snapshot.byteCount else { throw OutboxAttachmentError.unavailable }
+            return data
+        } catch { throw OutboxAttachmentError.unavailable }
     }
 
     private func commit(_ next: [OutboxItem]) -> Bool {

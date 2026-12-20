@@ -128,6 +128,11 @@ enum MailComposeSource {
         draft.source = prepared
         if draft.mode == "edit" { draft.htmlBody = clean; draft.body = MailHTML.plainText(clean) }
         if ["forward", "edit"].contains(draft.mode) {
+            // Older Zoho OAuth caches may have treated a failed manifest
+            // request as an empty list. Never forward that snapshot bare.
+            if Trust.mail(source.message.origin), source.message.attachment, source.visibleAttachments.isEmpty {
+                throw Failure.attachment
+            }
             do {
                 for file in source.visibleAttachments {
                     try check()

@@ -20,7 +20,7 @@ struct MCPSettingsView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text("MCP（AI 助手对接）")
                     .font(.system(size: 15, weight: .semibold))
-                Text("内置本机 MCP 服务（仅监听本机回环地址），让 Claude、Gemini、ChatGPT 等主流 AI 直接读取已登录邮箱，无需在每个 AI 客户端重复填写账号密码。")
+                Text("内置本机 MCP 服务（仅监听本机回环地址），仅向你明确配置且持有令牌的本机 AI 客户端开放已登录邮箱。网页客户端不能直接连接。")
                     .font(.system(size: 11))
                     .foregroundStyle(Palette.secondaryText)
             }
@@ -31,10 +31,11 @@ struct MCPSettingsView: View {
                         Toggle("启用本地 MCP 服务", isOn: Binding(
                             get: { state.preferences.value.mcpEnabled },
                             set: { enabled in
-                                state.preferences.value.mcpEnabled = enabled
-                                state.preferences.save()
-                                server.applyPreferencesAndRestart()
-                                state.objectWillChange.send()
+                                if enabled && !MailMCPAccess.validVerifier(state.preferences.value.mcpTokenVerifier) {
+                                    copiedNotice = "请先生成或保存令牌，再启用 MCP。"
+                                    return
+                                }
+                                savePreferences { $0.mcpEnabled = enabled }
                             }
                         ))
                         Spacer()
@@ -62,9 +63,7 @@ struct MCPSettingsView: View {
                             .frame(width: 96)
                         Button("应用并重启") {
                             if let p = Int(portText.trimmingCharacters(in: .whitespaces)), (1024...65535).contains(p) {
-                                state.preferences.value.mcpPort = p
-                                state.preferences.save()
-                                server.applyPreferencesAndRestart()
+                                savePreferences { $0.mcpPort = p }
                             } else {
                                 portText = "\(state.preferences.value.mcpPort)"
                             }
@@ -108,23 +107,19 @@ struct MCPSettingsView: View {
                 }
             }
 
-            SettingsCard(title: "AI 权限与访问控制", detail: "读取账号、文件夹、邮件、正文、附件与图片默认开启；绝不提供自动发信能力。") {
+            SettingsCard(title: "AI 权限与访问控制", detail: "仅在你启用 MCP 并通过令牌验证后，可读取账号、邮件与附件；创建草稿和修改状态需分别开启，不提供自动发信。") {
                 VStack(alignment: .leading, spacing: 10) {
                     Toggle("允许 AI 创建草稿（仅保存至本机草稿，需人工检查后发送）", isOn: Binding(
                         get: { state.preferences.value.mcpAllowDrafts },
                         set: { val in
-                            state.preferences.value.mcpAllowDrafts = val
-                            state.preferences.save()
-                            state.objectWillChange.send()
+                            savePreferences { $0.mcpAllowDrafts = val }
                         }
                     ))
 
                     Toggle("允许 AI 修改邮件状态（标记已读/未读、归档、增删标签）", isOn: Binding(
                         get: { state.preferences.value.mcpAllowMutations },
                         set: { val in
-                            state.preferences.value.mcpAllowMutations = val
-                            state.preferences.save()
-                            state.objectWillChange.send()
+                            savePreferences { $0.mcpAllowMutations = val }
                         }
                     ))
 
@@ -135,23 +130,29 @@ struct MCPSettingsView: View {
                             .font(.system(size: 12))
                             .foregroundStyle(Palette.secondaryText)
                             .frame(width: 64, alignment: .leading)
-                        TextField("留空表示本机免令牌访问", text: $tokenText)
+                        SecureField("32–128 位，字母、数字、- 或 _", text: $tokenText)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 11.5, design: .monospaced))
                             .frame(minWidth: 140, maxWidth: .infinity)
                         Button("保存") {
-                            state.preferences.value.mcpToken = tokenText.trimmingCharacters(in: .whitespacesAndNewlines)
-                            state.preferences.save()
-                            copiedNotice = state.preferences.value.mcpToken.isEmpty ? "已关闭令牌校验" : "已保存访问令牌"
+                            let token = tokenText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard let verifier = MailMCPAccess.verifier(for: token) else {
+                                copiedNotice = "令牌应为 32–128 位，仅使用字母、数字、- 或 _。"
+                                return
+                            }
+                            if savePreferences({ $0.mcpTokenVerifier = verifier }) {
+                                tokenText = token
+                                copiedNotice = "已保存访问令牌，请复制配置。"
+                            }
                         }
                         .buttonStyle(GhostButtonStyle(tint: Palette.accent))
                         .fixedSize()
                         Button("随机生成") {
                             let generated = "ml_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-                            tokenText = generated
-                            state.preferences.value.mcpToken = generated
-                            state.preferences.save()
-                            copiedNotice = "已生成并保存新令牌"
+                            if let verifier = MailMCPAccess.verifier(for: generated), savePreferences({ $0.mcpTokenVerifier = verifier }) {
+                                tokenText = generated
+                                copiedNotice = "已生成并保存新令牌"
+                            }
                         }
                         .buttonStyle(GhostButtonStyle())
                         .fixedSize()
@@ -159,13 +160,13 @@ struct MCPSettingsView: View {
                 }
             }
 
-            SettingsCard(title: "主流 AI 客户端一键配置", detail: "复制下方配置粘贴到对应 AI 客户端即可使用；保持 Mail Lite 运行即可随时读取邮件与附件。") {
+            SettingsCard(title: "本机 AI 客户端配置", detail: "配置包含访问令牌，请勿分享。令牌不会存入设置；重新打开设置后，输入原令牌或生成新令牌才能再次复制。") {
                 VStack(alignment: .leading, spacing: 10) {
                     Picker("客户端", selection: $selectedClient) {
                         Text("Claude").tag(0)
                         Text("Gemini / IDE").tag(1)
                         Text("Codex (TOML)").tag(2)
-                        Text("ChatGPT / HTTP").tag(3)
+                        Text("本机 HTTP").tag(3)
                     }
                     .labelsHidden()
                     .pickerStyle(.segmented)
@@ -176,7 +177,7 @@ struct MCPSettingsView: View {
                         .fixedSize(horizontal: false, vertical: true)
 
                     ScrollView(.horizontal, showsIndicators: true) {
-                        Text(clientSnippet)
+                        Text(clientSnippet(includeSecret: false))
                             .font(.system(size: 11, design: .monospaced))
                             .textSelection(.enabled)
                             .padding(10)
@@ -188,11 +189,12 @@ struct MCPSettingsView: View {
 
                     HStack(spacing: 10) {
                         Button {
-                            copyToPasteboard(clientSnippet, label: "已复制配置到剪贴板")
+                            copyToPasteboard(clientSnippet(includeSecret: true), label: "已复制配置（内含访问令牌）")
                         } label: {
                             Label("复制配置", systemImage: "doc.on.doc")
                         }
                         .buttonStyle(PrimaryButtonStyle())
+                        .disabled(!canCopyConfiguration || !state.preferences.value.mcpEnabled)
 
                         if let copiedNotice {
                             Text(copiedNotice)
@@ -206,7 +208,6 @@ struct MCPSettingsView: View {
         }
         .onAppear {
             portText = "\(state.preferences.value.mcpPort)"
-            tokenText = state.preferences.value.mcpToken
         }
     }
 
@@ -223,12 +224,31 @@ struct MCPSettingsView: View {
         case 2:
             return "粘贴到 Codex 配置文件（config.toml）中，重启会话即可直接读取邮件、附件与图片。"
         default:
-            return "适用于支持 Streamable HTTP MCP 的客户端（Claude Code、ChatGPT 开发者连接器、Cursor HTTP MCP 等）。"
+            return "适用于支持 Streamable HTTP MCP 的本机应用，网页和云端无法访问此地址。"
         }
     }
 
-    private var clientSnippet: String {
-        let token = state.preferences.value.mcpToken.trimmingCharacters(in: .whitespacesAndNewlines)
+    @discardableResult
+    private func savePreferences(_ change: (inout NativePreferences) -> Void) -> Bool {
+        let snapshot = state.preferences.value
+        change(&state.preferences.value)
+        guard state.preferences.save() else {
+            state.preferences.value = snapshot
+            server.stop()
+            copiedNotice = "无法保存设置，原配置未被替换。"
+            return false
+        }
+        server.applyPreferencesAndRestart()
+        state.objectWillChange.send()
+        return true
+    }
+
+    private var canCopyConfiguration: Bool {
+        MailMCPAccess.verifier(for: tokenText) == state.preferences.value.mcpTokenVerifier
+    }
+
+    private func clientSnippet(includeSecret: Bool) -> String {
+        let token = includeSecret ? tokenText : "（令牌未显示）"
         if selectedClient == 2 {
             var lines = [
                 "[mcp_servers.mail-lite]",
@@ -243,7 +263,8 @@ struct MCPSettingsView: View {
         if selectedClient == 0 || selectedClient == 1 {
             entry = [
                 "command": executablePath,
-                "args": ["--mcp-stdio"]
+                "args": ["--mcp-stdio"],
+                "env": ["MAIL_LITE_MCP_TOKEN": token]
             ]
         } else {
             var httpEntry: [String: Any] = [

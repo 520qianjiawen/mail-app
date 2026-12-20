@@ -154,6 +154,7 @@ enum ListFilter: Int, CaseIterable, Identifiable {
     private var wakeObserver: NSObjectProtocol?
     private(set) var viewWindows: [MailViewQuery: MailViewWindow] = [:]
     private var messageObservationSerial: [String: UInt64] = [:]
+    private var imapGenerations: [String: [String: (validity: UInt32, serial: UInt64)]] = [:]
     private var pendingReadMutations: [String: (unread: Bool, token: UUID)] = [:]
     private var recentReadAcknowledgements: [String: (unread: Bool, expiresAt: Date)] = [:]
     private var postMutationSyncTask: Task<Void, Never>?
@@ -207,8 +208,8 @@ enum ListFilter: Int, CaseIterable, Identifiable {
         draftStore = localDrafts
         outboxStore = queue
         repliedStore = repliedTracker
-        outbox = queue.all().filter { !["sent", "cancelled"].contains($0.state) }
         let identifiers = Set(loaded.map { $0.id })
+        outbox = queue.all().filter { identifiers.contains($0.accountID) && !["sent", "cancelled"].contains($0.state) }
         for item in mailboxCache.contexts(accounts: identifiers) {
             sessions[item.accountID] = item
             foldersByAccount[item.accountID] = item.folders
@@ -222,6 +223,7 @@ enum ListFilter: Int, CaseIterable, Identifiable {
         expandedAccounts = Set(loaded.map { $0.id })
         restoreScope()
         rebuildRows()
+        if prefs.readError { status = "无法读取本机设置；原文件已保留。请恢复设置后重新启动。" }
     }
 
     func saveLayout() {
@@ -243,6 +245,13 @@ enum ListFilter: Int, CaseIterable, Identifiable {
         // Hook-driven fixtures exercise the real scheduler without timers,
         // notification permissions, account sessions or login documents.
         if fixture { rebuildRows(); return }
+        guard !preferences.readError else { return }
+        if !preferences.discardLegacyMCPToken() {
+            status = "旧版 MCP 令牌未能从本机设置移除；不会继续使用旧令牌。"
+        }
+        if !ZohoOAuthManager.removeLegacyTokenCache(directory: preferences.directory) {
+            status = "旧版的短期 Zoho 令牌缓存未能删除；新版不会读取或写入此缓存。"
+        }
         beginViewLoad(silent: false, more: false)
         syncObservers.append(NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.handleSyncEvent(.activation) }
@@ -350,12 +359,31 @@ enum ListFilter: Int, CaseIterable, Identifiable {
         return (config, password)
     }
 
+    private func verifiedOAuthMailbox(_ account: MailAccount) -> (email: String, remoteID: String, region: String)? {
+        guard !account.isIMAPSMTP else { return nil }
+        if let email = account.oauthMailboxEmail, let id = account.oauthMailboxID,
+           let region = Region.find(account.region) {
+            return (email.lowercased(), id, region.domain)
+        }
+        if let context = sessions[account.id], Trust.mail(context.origin),
+           let host = context.origin.host, let id = Trust.numericID(context.remoteID) {
+            return (context.email.lowercased(), id, String(host.dropFirst("mail.".count)))
+        }
+        return nil
+    }
+
     func oauthCredential(for account: MailAccount) -> ZohoOAuthCredential? {
         guard !account.isIMAPSMTP else { return nil }
-        if let email = sessions[account.id]?.email, let cred = ZohoOAuthCredential.find(email: email) {
-            return cred
+        if let expected = verifiedOAuthMailbox(account) {
+            guard let credential = ZohoOAuthCredential.find(email: expected.email),
+                  credential.accountID == expected.remoteID, credential.region == expected.region else { return nil }
+            return credential
         }
-        return ZohoOAuthCredential.find(email: account.name)
+        // Legacy bootstrap can discover a session from the account's original
+        // email. Never use the display name for reauthorization or removal.
+        guard let credential = ZohoOAuthCredential.find(email: account.name),
+              credential.region == Region.find(account.region)?.domain else { return nil }
+        return credential
     }
 
     func isZohoOAuth(_ account: MailAccount) -> Bool {
@@ -726,20 +754,27 @@ enum ListFilter: Int, CaseIterable, Identifiable {
                 return page
             }
             var page = try await fetchPage(start)
+            let restartIMAPWindow = more && account.isIMAPSMTP && page.imapUIDValidity.map {
+                imapGenerations[account.id]?[page.folderID]?.validity != $0
+            } == true
+            if restartIMAPWindow { page = try await fetchPage(1) }
             var combined = page.messages
-            var cursor = start
+            var cursor = restartIMAPWindow ? 1 : start
+            let validity = page.imapUIDValidity
             // Re-fetch the complete previously loaded window, then replace
             // membership once. Failure never truncates a successful old view.
             while !more, page.more, page.next < loadedNext {
                 guard page.next > cursor, !Task.isCancelled, generation == self.generation else { throw MailFailure.response }
                 cursor = page.next
                 page = try await fetchPage(cursor)
+                guard page.imapUIDValidity == validity else { throw IMAPClientError.staleMailbox }
                 combined += page.messages
             }
-            if !more { page = InboxPage(messages: combined, remoteID: page.remoteID, folderID: page.folderID, next: page.next, more: page.more) }
+            if !more { page = InboxPage(messages: combined, remoteID: page.remoteID, folderID: page.folderID,
+                                        next: page.next, more: page.more, imapUIDValidity: validity) }
             guard !Task.isCancelled, generation == self.generation, scope == requestScope,
                   acceptsReply(accountID: account.id, lifetime: fence.lifetime, revision: fence.mutationRevision) else { return }
-            guard mergeObservation(page, account: account, query: query, replacing: !more, serial: fence.observationSerial) else { return }
+            guard mergeObservation(page, account: account, query: query, replacing: !more || restartIMAPWindow, serial: fence.observationSerial) else { return }
             // A complete, successful Inbox unread query is an authoritative
             // counter observation. Cached message metadata may include old
             // unread flags and must not override an empty result.
@@ -840,7 +875,7 @@ enum ListFilter: Int, CaseIterable, Identifiable {
         }
         let lifetime = syncLifetime, revision = mutationRevisions[account.id, default: 0]
         if account.isIMAPSMTP {
-            if let saved = sessions[account.id] {
+            if let saved = sessions[account.id], saved.folders.allSatisfy({ $0.imapSystemRole != nil }) {
                 guard acceptsReply(accountID: account.id, lifetime: lifetime, revision: revision) else { throw CancellationError() }
                 return saved
             }
@@ -896,6 +931,7 @@ enum ListFilter: Int, CaseIterable, Identifiable {
             var value = folder
             if value.unread == nil { value.unread = previous[folder.id]?.unread }
             if value.total == nil { value.total = previous[folder.id]?.total }
+            if account.isIMAPSMTP { value.imapUIDValidity = previous[folder.id]?.imapUIDValidity }
             return value
         }
         if context.inbox?.unread != nil {
@@ -945,6 +981,12 @@ enum ListFilter: Int, CaseIterable, Identifiable {
                   Trust.numericID(message.id) != nil && Trust.numericID(message.folderID) != nil &&
                   (query.kind != "folder" || message.folderID == query.identifier)
               }) else { return false }
+        if account.isIMAPSMTP, !fixture {
+            guard let validity = page.imapUIDValidity, validity > 0,
+                  page.messages.allSatisfy({ $0.folderID == page.folderID && $0.imapUIDValidity == validity }),
+                  observeIMAPGeneration(accountID: account.id, folderID: page.folderID, validity: validity, serial: serial)
+            else { return false }
+        }
         let accepted = page.messages.filter { message in
             serial >= messageObservationSerial[message.key, default: 0]
         }
@@ -978,6 +1020,46 @@ enum ListFilter: Int, CaseIterable, Identifiable {
         viewWindows[query] = MailViewWindow(keys: keys.filter { seen.insert($0).inserted }, next: page.next, more: page.more, serial: serial)
         let legacyKey = "\(account.id):\(query.kind == "label" ? "label:" + query.identifier : query.identifier)"
         moreByFolder[legacyKey] = page.more
+        return true
+    }
+
+    private func observeIMAPGeneration(accountID: String, folderID: String, validity: UInt32, serial: UInt64) -> Bool {
+        let prior = imapGenerations[accountID]?[folderID]
+        let previousValidity = prior?.validity ?? sessions[accountID]?.folders.first(where: { $0.id == folderID })?.imapUIDValidity
+        // An older response must not bring back invalidated UIDs.
+        if let prior, prior.validity != validity, prior.serial > serial { return false }
+        imapGenerations[accountID, default: [:]][folderID] = (validity, max(prior?.serial ?? 0, serial))
+        if var context = sessions[accountID],
+           let index = context.folders.firstIndex(where: { $0.id == folderID }),
+           context.folders[index].imapUIDValidity != validity {
+            context.folders[index].imapUIDValidity = validity
+            sessions[accountID] = context
+            foldersByAccount[accountID] = context.folders
+            cache.store(context)
+        }
+        let offline = Set(preferences.value.offlineSaved)
+        let retired = messageStore.values.filter {
+            $0.accountID == accountID && $0.folderID == folderID && $0.imapUIDValidity != validity &&
+                (!offline.contains($0.key) || previousValidity != validity)
+        }
+        if (previousValidity != nil && previousValidity != validity) || !retired.isEmpty {
+            let staleKeys = Set(retired.map(\.key))
+            viewWindows = viewWindows.filter { key, window in
+                key.accountID != accountID ||
+                    (key.identifier != folderID && key.kind != "search" && window.keys.allSatisfy { !staleKeys.contains($0) })
+            }
+            if let activeKey, staleKeys.contains(activeKey) && scope.kind != .offline { closeReader() }
+            selectedKeys.subtract(staleKeys)
+            for key in staleKeys {
+                pendingReadMutations[key] = nil
+                recentReadAcknowledgements[key] = nil
+                messageObservationSerial[key] = nil
+                knownUnread.remove(key)
+                guard !offline.contains(key) else { continue }
+                messageStore[key] = nil
+                cache.removeMessage(key)
+            }
+        }
         return true
     }
 
@@ -1018,7 +1100,12 @@ enum ListFilter: Int, CaseIterable, Identifiable {
                 return window.keys.compactMap { messageStore[$0] }
             }
             if scope.kind == .search { return [] }
-            return messageStore.values.filter { $0.accountID == account.id }
+            return messageStore.values.filter { message in
+                guard message.accountID == account.id else { return false }
+                guard account.isIMAPSMTP, let known = imapGenerations[account.id]?[message.folderID]?.validity ??
+                    sessions[account.id]?.folders.first(where: { $0.id == message.folderID })?.imapUIDValidity else { return true }
+                return message.imapUIDValidity == known
+            }
         }
     }
 
@@ -1637,6 +1724,17 @@ enum ListFilter: Int, CaseIterable, Identifiable {
 
     private func enqueueMutation(_ action: MailAction, targets: [MailMessage], quiet: Bool) -> [Task<Void, Never>] {
         guard !stopped else { return [] }
+        let localOnly: Bool
+        switch action { case .label, .snooze, .pin: localOnly = true; default: localOnly = false }
+        if !fixture, !localOnly, targets.contains(where: { message in
+            guard accounts.contains(where: { $0.id == message.accountID && $0.isIMAPSMTP }) else { return false }
+            let known = imapGenerations[message.accountID]?[message.folderID]?.validity ??
+                sessions[message.accountID]?.folders.first(where: { $0.id == message.folderID })?.imapUIDValidity
+            return message.imapUIDValidity == nil || (known != nil && known != message.imapUIDValidity)
+        }) {
+            if !quiet { status = IMAPClientError.staleMailbox.safeMutationMessage ?? "请刷新邮件后重试" }
+            return []
+        }
         let groups = Dictionary(grouping: targets.filter { Trust.numericID($0.id) != nil }, by: { $0.accountID })
         let lifetime = syncLifetime
         let isReadToggle = !fixture && (action == .read || action == .unread)
@@ -1801,6 +1899,15 @@ enum ListFilter: Int, CaseIterable, Identifiable {
 
     private func applyLocal(_ action: MailAction, _ messages: [MailMessage]) {
         for message in messages {
+            if action == .archive || action == .unarchive,
+               accounts.first(where: { $0.id == message.accountID })?.isIMAPSMTP == true {
+                // IMAP archive/unarchive is a real move, not a folder-local
+                // archive flag. The destination will issue its own UID.
+                readingRemovalRevisions[message.key, default: 0] &+= 1
+                messageStore.removeValue(forKey: message.key)
+                if !fixture { cache.removeMessage(message.key) }
+                continue
+            }
             switch action {
             case .trash, .move, .spam, .notSpam:
                 readingRemovalRevisions[message.key, default: 0] &+= 1
@@ -1869,7 +1976,11 @@ enum ListFilter: Int, CaseIterable, Identifiable {
             do {
                 if account.isIMAPSMTP {
                     let (config, password) = try self.imapCredentials(for: account)
-                    try await IMAPClient.emptyFolder(mailbox: folder.type, config: config, password: password)
+                    let context = try await IMAPClient.discover(account: account, config: config, password: password)
+                    guard let role = folder.systemName, ["Trash", "Spam"].contains(role),
+                          let current = context.folders.first(where: { $0.id == folder.id && $0.type == folder.type && $0.systemName == role }),
+                          current.imapRoleVerified == true else { throw IMAPClientError.unsafePurgeFolder }
+                    try await IMAPClient.emptyFolder(mailbox: current.type, config: config, password: password)
                 } else {
                     let context = try await self.mailbox(account)
                     if let credential = ZohoOAuthCredential.find(email: context.email) {
@@ -1890,7 +2001,9 @@ enum ListFilter: Int, CaseIterable, Identifiable {
                 }
                 self.rebuildRows()
                 self.status = "已清空\(folder.title)"
-            } catch { self.status = "清空失败：\((error as? MailFailure)?.label ?? "请稍后重试")" }
+            } catch {
+                self.status = "清空失败：\((error as? IMAPClientError)?.safeMutationMessage ?? (error as? MailFailure)?.label ?? "请稍后重试")"
+            }
         }
     }
 
@@ -2119,6 +2232,10 @@ enum ListFilter: Int, CaseIterable, Identifiable {
 
     func updateIMAPSMTPAccount(_ account: MailAccount, name: String, config: IMAPSMTPConfig, password: String) {
         guard let index = accounts.firstIndex(where: { $0.id == account.id }) else { return }
+        guard let oldConfig = accounts[index].imapSmtp, oldConfig.sameIncomingMailbox(as: config) else {
+            status = "登录邮箱或收件服务器已变更，请添加为新账号。旧邮件、草稿和待发送邮件不会迁移。"
+            return
+        }
         guard MailAccountKeychain.savePassword(password, for: account.id) else {
             status = "未更新账号：无法写入本地凭据库，请检查文件权限或从备份恢复后重试"
             return
@@ -2145,23 +2262,27 @@ enum ListFilter: Int, CaseIterable, Identifiable {
             guard let self else { return }
             do {
                 let result = try await ZohoOAuthLogin.authenticate(initialRegionDomain: initialRegion.domain)
-                let email = result.credential.email
+                guard !self.stopped, !self.preferences.readError else { return }
+                let credential = try ZohoOAuthStore.shared.save(result.credential)
+                let email = credential.email
                 let regionID = result.credential.regionID
                 let account: MailAccount
                 if let existingIndex = self.accounts.firstIndex(where: {
-                    !$0.isIMAPSMTP && (
-                        self.sessions[$0.id]?.email.caseInsensitiveCompare(email) == .orderedSame ||
-                        $0.name.caseInsensitiveCompare(email) == .orderedSame
-                    )
+                    guard let target = self.verifiedOAuthMailbox($0) else { return false }
+                    return target.email.caseInsensitiveCompare(email) == .orderedSame &&
+                        target.remoteID == credential.accountID && target.region == credential.region
                 }) {
                     self.accounts[existingIndex].region = regionID
+                    self.accounts[existingIndex].oauthMailboxEmail = credential.email
+                    self.accounts[existingIndex].oauthMailboxID = credential.accountID
                     if let prefIndex = self.preferences.value.accounts.firstIndex(where: { $0.id == self.accounts[existingIndex].id }) {
-                        self.preferences.value.accounts[prefIndex].region = regionID
+                        self.preferences.value.accounts[prefIndex] = self.accounts[existingIndex]
                         self.preferences.save()
                     }
                     account = self.accounts[existingIndex]
                 } else {
-                    let created = MailAccount(id: UUID().uuidString.lowercased(), name: email, region: regionID)
+                    let created = MailAccount(id: UUID().uuidString.lowercased(), name: email, region: regionID,
+                                              oauthMailboxEmail: credential.email, oauthMailboxID: credential.accountID)
                     self.accounts.append(created)
                     self.preferences.value.accounts.append(created)
                     self.preferences.save()
@@ -2173,6 +2294,7 @@ enum ListFilter: Int, CaseIterable, Identifiable {
                 self.sendAuthVerifiedAccounts.insert(account.id)
                 self.sendAuthRequiredAccounts.remove(account.id)
                 self.status = "已通过 OAuth 连接 \(email)"
+                await ZohoOAuthManager.shared.primeToken(result.accessToken, for: credential.email, expiresIn: result.expiresIn)
                 self.refresh()
                 await self.loadLabels(account)
             } catch let error as ZohoOAuthLoginError {
@@ -2184,24 +2306,31 @@ enum ListFilter: Int, CaseIterable, Identifiable {
     }
 
     func reauthorizeZohoOAuth(_ account: MailAccount, retryOutboxID: String? = nil) {
-        primarySenderSync.invalidate(accountID: account.id)
-        accountErrors[account.id] = nil
+        guard !preferences.readError, verifiedOAuthMailbox(account) != nil,
+              let prior = oauthCredential(for: account) else {
+            status = "无法确认原 Zoho 邮箱，未发起重新授权。"
+            return
+        }
         status = "正在打开 Zoho OAuth 窗口重新授权 \(account.name)…"
-        let initialDomain = Region.find(account.region)?.domain ?? "zoho.com"
+        let lifetime = contextActionLifetime()
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                let result = try await ZohoOAuthLogin.authenticate(initialRegionDomain: initialDomain)
-                if let idx = self.accounts.firstIndex(where: { $0.id == account.id }) {
-                    self.accounts[idx].region = result.credential.regionID
-                    if let prefIdx = self.preferences.value.accounts.firstIndex(where: { $0.id == account.id }) {
-                        self.preferences.value.accounts[prefIdx].region = result.credential.regionID
-                        self.preferences.save()
-                    }
+                let result = try await ZohoOAuthLogin.authenticate(initialRegionDomain: prior.region)
+                guard self.acceptsLifetimeReply(accountID: account.id, lifetime: lifetime),
+                      self.oauthCredential(for: account) == prior else { return }
+                guard prior.isSameMailbox(as: result.credential) else {
+                    self.status = "登录的不是原 Zoho 邮箱，未保存授权，也未重试待发邮件。"
+                    return
                 }
+                let credential = try ZohoOAuthStore.shared.save(result.credential)
+                await ZohoOAuthManager.shared.primeToken(result.accessToken, for: credential.email, expiresIn: result.expiresIn)
+                guard self.acceptsLifetimeReply(accountID: account.id, lifetime: lifetime) else { return }
+                self.primarySenderSync.invalidate(accountID: account.id)
+                self.accountErrors[account.id] = nil
                 self.sendAuthVerifiedAccounts.insert(account.id)
                 self.sendAuthRequiredAccounts.remove(account.id)
-                self.status = "已完成 \(result.credential.email) 的 OAuth 重新授权"
+                self.status = "已完成 \(credential.email) 的 OAuth 重新授权"
                 if let retryOutboxID {
                     self.retryOutbox(retryOutboxID)
                 } else {
@@ -2265,9 +2394,26 @@ enum ListFilter: Int, CaseIterable, Identifiable {
         }
     }
 
+    // Refuse removal while there is unsent work the user can still recover.
+    func accountRemovalBlocker(_ account: MailAccount) -> String? {
+        if preferences.readError { return "无法读取本机设置。请恢复后再移除账号。" }
+        if composeControllers.contains(where: { $0.draft.accountID == account.id }) ||
+            inlineReplyModel?.draft.accountID == account.id {
+            return "请先关闭或保存此账号的写信窗口。"
+        }
+        if let error = outboxStore.persistenceError { return "无法确认此账号是否有待发邮件：\(error)" }
+        if outboxStore.all().contains(where: { $0.accountID == account.id && !["sent", "cancelled"].contains($0.state) }) {
+            return "此账号还有待发或结果未确认的邮件。请先到发件箱处理，避免丢失。"
+        }
+        if !draftStore.all(accounts: [account.id]).isEmpty {
+            return "此账号仍有本机草稿。请先复制需要的内容并处理草稿，再移除账号。"
+        }
+        return nil
+    }
+
     func removeAccount(_ account: MailAccount) {
-        guard mailReminderStore.removeAccount(accountID: account.id) else { return }
-        // Fence replies immediately, before asynchronous WebKit data cleanup.
+        if let message = accountRemovalBlocker(account) { status = message; return }
+        guard !invalidatedAccounts.contains(account.id) else { return }
         invalidateAccount(account.id)
         Task { @MainActor in await self.removeAccountAndWait(account) }
     }
@@ -2283,17 +2429,80 @@ enum ListFilter: Int, CaseIterable, Identifiable {
     }
 
     func removeAccountAndWait(_ account: MailAccount) async {
-        guard mailReminderStore.removeAccount(accountID: account.id) else { return }
-        let oauthEmail = sessions[account.id]?.email ?? oauthCredential(for: account)?.email
+        guard accounts.contains(where: { $0.id == account.id }) else { return }
+        var success = false
+        defer { if !success { invalidatedAccounts.remove(account.id) } }
+        if let message = accountRemovalBlocker(account) { status = message; return }
+        var oauthEmail: String?
+        if !fixture, !account.isIMAPSMTP {
+            do {
+                let stored = try ZohoOAuthStore.shared.checkedCredentials()
+                if let expected = verifiedOAuthMailbox(account) {
+                    if let credential = stored[expected.email] {
+                        guard credential.accountID == expected.remoteID, credential.region == expected.region,
+                              credential.email.caseInsensitiveCompare(expected.email) == .orderedSame else {
+                            status = "账号未移除：本机授权与此 Zoho 邮箱身份不一致。"
+                            return
+                        }
+                        let shared = accounts.contains { other in
+                            guard other.id != account.id, let mailbox = verifiedOAuthMailbox(other) else { return false }
+                            return mailbox == expected
+                        }
+                        if !shared { oauthEmail = credential.email }
+                    }
+                } else if !stored.isEmpty {
+                    status = "账号未移除：无法确认旧版 Zoho 邮箱身份。请先登录原邮箱重新同步，再重试。"
+                    return
+                }
+            } catch {
+                status = "账号未移除：无法检查本机 Zoho 凭据库。请恢复凭据库后重试。"
+                return
+            }
+        }
         invalidateAccount(account.id)
-        if account.isIMAPSMTP { MailAccountKeychain.deletePassword(for: account.id) }
-        if let oauthEmail, !account.isIMAPSMTP {
-            ZohoOAuthStore.shared.delete(email: oauthEmail)
+        guard mailReminderStore.removeAccount(accountID: account.id) else {
+            status = "账号未移除：无法清理本机提醒。"
+            return
+        }
+        if !fixture, account.isIMAPSMTP, !MailAccountKeychain.deletePassword(for: account.id) {
+            status = "账号未移除：无法清除本机密码。请检查凭据库后重试。"
+            return
+        }
+        if !fixture, let oauthEmail {
+            guard ZohoOAuthStore.shared.delete(email: oauthEmail) else {
+                status = "账号未移除：无法清除本机 OAuth 凭据。请检查凭据库后重试。"
+                return
+            }
             await ZohoOAuthManager.shared.invalidate(oauthEmail)
         }
-        if let session = accountSessions[account.id] { await session.clearData() }
+        if !fixture, !account.isIMAPSMTP {
+            if let session = accountSessions[account.id] { await session.clearData() }
+            else {
+                let store = WKWebsiteDataStore(forIdentifier: account.dataIdentifier)
+                await store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
+            }
+        }
         accountSessions[account.id] = nil
         sessions[account.id] = nil
+        guard cache.removeAccount(account.id) else {
+            status = "账号未移除：清理本机邮件缓存失败，登录状态可能已清除。请重试。"
+            return
+        }
+        let previousPreferences = preferences.value
+        preferences.value.accounts.removeAll { $0.id == account.id }
+        preferences.value.accountSignatures.removeValue(forKey: account.id)
+        preferences.value.defaultSignatureByAccount.removeValue(forKey: account.id)
+        preferences.value.signatures?.removeValue(forKey: account.id)
+        preferences.value.senderDisplayNames.removeValue(forKey: account.id)
+        preferences.value.defaultBccByAccount.removeValue(forKey: account.id)
+        preferences.value.vacationEnabled.removeValue(forKey: account.id)
+        preferences.value.vacationMessage.removeValue(forKey: account.id)
+        preferences.value.offlineSaved.removeAll { $0.hasPrefix(account.id + ":") }
+        guard preferences.save() else {
+            preferences.value = previousPreferences
+            status = "账号移除未保存；登录状态和邮件缓存可能已清除。请检查本机设置文件后重试。"
+            return
+        }
         counterSyncedAt[account.id] = nil
         counterRefreshPending.remove(account.id)
         adoptedCatalogSerial[account.id] = nil
@@ -2303,27 +2512,20 @@ enum ListFilter: Int, CaseIterable, Identifiable {
         sendAuthVerifiedAccounts.remove(account.id)
         labelsByAccount[account.id] = nil
         foldersByAccount[account.id] = nil
-        cache.removeAccount(account.id)
         for (key, message) in messageStore where message.accountID == account.id {
             messageStore.removeValue(forKey: key)
         }
         accounts.removeAll { $0.id == account.id }
-        preferences.value.accounts.removeAll { $0.id == account.id }
-        preferences.value.accountSignatures.removeValue(forKey: account.id)
-        preferences.value.defaultSignatureByAccount.removeValue(forKey: account.id)
-        preferences.value.signatures?.removeValue(forKey: account.id)
-        preferences.value.senderDisplayNames.removeValue(forKey: account.id)
         signatureAccountEpoch[account.id, default: 0] &+= 1
         remoteSignatureCache = remoteSignatureCache.filter { !$0.key.hasPrefix(account.id + "\u{1f}") }
         signaturesVersion += 1
-        preferences.save()
-        let affected = composeControllers.filter { $0.draft.accountID == account.id }
-        for composer in affected { composer.close(save: false) }
+        reloadOutbox()
         if scope.accountID == account.id { showAllInbox() } else { refresh() }
         foldersVersion += 1
         totalAccounts = accounts.count
         rebuildRows()
-        status = "已移除 \(account.name)"
+        status = "已移除 \(account.name)；服务器邮件不受影响。"
+        success = true
     }
 
     // MARK: - Folders and labels
@@ -2761,7 +2963,8 @@ enum ListFilter: Int, CaseIterable, Identifiable {
     // MARK: - Outbox
 
     func reloadOutbox() {
-        outbox = outboxStore.all().filter { !["sent", "cancelled"].contains($0.state) }.sorted { ($0.scheduledAt ?? $0.createdAt) < ($1.scheduledAt ?? $1.createdAt) }
+        let activeAccountIDs = Set(accounts.map(\.id))
+        outbox = outboxStore.all().filter { activeAccountIDs.contains($0.accountID) && !["sent", "cancelled"].contains($0.state) }.sorted { ($0.scheduledAt ?? $0.createdAt) < ($1.scheduledAt ?? $1.createdAt) }
         let nonIMAPIDs = Set(accounts.filter { !$0.isIMAPSMTP }.map(\.id))
         let failedAuthAccounts = Set(outbox.compactMap { item -> String? in
             guard item.state == "failed", nonIMAPIDs.contains(item.accountID),
@@ -2813,6 +3016,7 @@ enum ListFilter: Int, CaseIterable, Identifiable {
             status = "发送中或结果未确认的邮件不能直接删除，请先核对已发送邮件"; return
         }
         var draft = draftStore.all(accounts: Set(accounts.map(\.id))).first { $0.id == item.draftID || $0.queuedItemID == id }
+        let unverifiedLegacyRecovery = draft == nil && item.attachmentManifest == nil
         do {
             if draft == nil {
                 var recovered = MailDraft(accountID: item.accountID, from: item.from, mode: "new", source: nil,
@@ -2820,7 +3024,13 @@ enum ListFilter: Int, CaseIterable, Identifiable {
                                           body: MailHTML.plainText(item.html))
                 recovered.htmlBody = item.html
                 recovered.trackingEnabled = item.trackingEnabled
-                for file in outboxStore.attachments(id) {
+                let files: [URL]
+                if unverifiedLegacyRecovery {
+                    files = try outboxStore.legacyAttachmentsForDraftRecovery(id)
+                } else {
+                    files = try outboxStore.verifiedAttachments(item, legacyFiles: nil).map { $0.url }
+                }
+                for file in files {
                     let name = OutboxStore.attachmentName(file)
                     let temporary = try draftStore.folder(recovered.id).appendingPathComponent("recover-\(UUID().uuidString)", isDirectory: true)
                     try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
@@ -2839,7 +3049,7 @@ enum ListFilter: Int, CaseIterable, Identifiable {
             try draftStore.save(saved)
             outboxStore.releaseAttachments(id)
             reloadOutbox(); draftsVersion += 1
-            status = "已取消发送，草稿已保留"
+            status = unverifiedLegacyRecovery ? "已取消发送并恢复旧草稿，重新发送前请核对附件" : "已取消发送，草稿已保留"
         } catch { reloadOutbox(); status = "草稿恢复未完成，原发件箱内容仍保留在本机，请重试" }
     }
 
@@ -2884,6 +3094,19 @@ enum ListFilter: Int, CaseIterable, Identifiable {
         var failureStage = "准备邮件"
         defer { uploadProgress.removeValue(forKey: id) }
         do {
+            failureStage = "核对附件"
+            var legacyFiles: [String]? = nil
+            if item.attachmentManifest == nil, let draftID = item.draftID,
+               let legacyDraft = draftStore.all(accounts: [item.accountID]).first(where: { $0.id == draftID && $0.queuedItemID == id }) {
+                legacyFiles = legacyDraft.files.map { URL(fileURLWithPath: $0).lastPathComponent }
+            }
+            let attachmentFiles: [(url: URL, snapshot: OutboxAttachment)]
+            if fixture, item.attachmentManifest == nil {
+                attachmentFiles = []
+            } else {
+                attachmentFiles = try outboxStore.verifiedAttachments(item, legacyFiles: legacyFiles)
+            }
+            failureStage = "准备邮件"
             if fixture, let hook = outboxSendHook {
                 guard outboxStore.update(id, { $0.postStarted = true }) else { throw MailFailure.response }
                 postStarted = true
@@ -2895,6 +3118,8 @@ enum ListFilter: Int, CaseIterable, Identifiable {
             // Only a transient copy receives provider-returned inline URLs.
             if item.trackingEnabled == true && !tracking.connected { throw MailTrackingFailure.disconnected }
             let preparedBody = try MailInlineImageSend.prepare(MailTrackingHTML.withoutOwnedPixels(item.html, records: tracking.records))
+            guard let addresses = MailAddresses.validated(item.to), !addresses.isEmpty,
+                  let copies = MailAddresses.validated(item.cc), let blind = MailAddresses.validated(item.bcc) else { throw MailFailure.rejected }
             let sendLifetime = contextActionLifetime()
             guard acceptsContextAction(accountID: account.id, lifetime: sendLifetime), !Task.isCancelled else { throw CancellationError() }
             let context = try await mailbox(account)
@@ -2906,13 +3131,24 @@ enum ListFilter: Int, CaseIterable, Identifiable {
                 _ = try MailSenderWire.fromAddress(item: item, allowedAddresses: sessions[account.id]?.addresses ?? [])
             }
             try checkSendContext()
+            let providerReplyID = item.providerReplyID(in: context)
+            if let inReplyTo = item.inReplyTo {
+                guard let safe = MailAddresses.safeHeaderValue(inReplyTo) else { throw MailFailure.rejected }
+                item.inReplyTo = safe
+            }
+            if let references = item.referencesHeader {
+                guard let safe = MailAddresses.safeHeaderValue(references) else { throw MailFailure.rejected }
+                item.referencesHeader = safe
+            }
+            // If neither an account-bound provider ID nor portable RFC
+            // headers are available, do not guess a reply target.
+            if item.replyToMessageID != nil, providerReplyID == nil, item.inReplyTo == nil {
+                throw MailFailure.folder
+            }
             if account.isIMAPSMTP {
                 let (config, password) = try imapCredentials(for: account)
-                let addresses = MailAddresses.validated(item.to) ?? []
-                let copies = MailAddresses.validated(item.cc) ?? []
-                let blind = MailAddresses.validated(item.bcc) ?? []
-                guard !addresses.isEmpty, context.accountID == item.accountID else { throw MailFailure.rejected }
-                let from = try MailSenderWire.fromAddress(item: item, allowedAddresses: context.addresses)
+                guard context.accountID == item.accountID else { throw MailFailure.rejected }
+                let from = item.from
                 var htmlForSMTP = preparedBody.html
                 var inlineParts: [OutgoingMIMEAttachment] = []
                 if !preparedBody.images.isEmpty {
@@ -2926,10 +3162,10 @@ enum ListFilter: Int, CaseIterable, Identifiable {
                         htmlForSMTP = rewritten
                     }
                 }
-                let attachmentFiles = outboxStore.attachments(id)
+                failureStage = "读取附件"
                 var fileParts: [OutgoingMIMEAttachment] = []
-                for file in attachmentFiles {
-                    let data = try Data(contentsOf: file)
+                for (file, snapshot) in attachmentFiles {
+                    let data = try outboxStore.readAttachment(file, snapshot: snapshot)
                     let name = OutboxStore.attachmentName(file)
                     fileParts.append(OutgoingMIMEAttachment(name: name, mimeType: MIMECodec.mimeType(for: name), data: data, cid: nil))
                 }
@@ -2940,9 +3176,10 @@ enum ListFilter: Int, CaseIterable, Identifiable {
                     guard let fragment = registered.fragment else { throw MailTrackingFailure.response }
                     htmlForSMTP = MailTrackingHTML.append(fragment, to: htmlForSMTP, tid: registered.tid)
                 }
-                let domain = config.email.split(separator: "@").last.map(String.init) ?? "mail-lite.local"
+                let domain = from.split(separator: "@").last.map(String.init) ?? "mail-lite.local"
                 let built = MIMECodec.build(
                     from: from,
+                    senderDisplayName: item.senderDisplayName,
                     to: addresses,
                     cc: copies,
                     subject: Trust.text(item.subject, limit: 1000),
@@ -2989,25 +3226,17 @@ enum ListFilter: Int, CaseIterable, Identifiable {
                 return
             }
             if let credential = ZohoOAuthCredential.find(email: context.email) {
-                let addresses = MailAddresses.validated(item.to) ?? []
-                let copies = MailAddresses.validated(item.cc) ?? []
-                let blind = MailAddresses.validated(item.bcc) ?? []
-                guard !addresses.isEmpty, context.accountID == item.accountID else { throw MailFailure.rejected }
+                guard context.accountID == item.accountID, credential.accountID == context.remoteID,
+                      context.origin.host?.lowercased() == "mail.\(credential.region.lowercased())" else { throw MailFailure.auth }
                 let from = try MailSenderWire.fromAddress(item: item, allowedAddresses: context.addresses)
-                let attachmentFiles = outboxStore.attachments(id)
                 let fileCount = preparedBody.images.count + attachmentFiles.count
-                let attachmentBytes = try attachmentFiles.reduce(Int64(0)) { total, file in
-                    total + Int64(try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
-                }
+                let attachmentBytes = attachmentFiles.reduce(Int64(0)) { $0 + Int64($1.snapshot.byteCount) }
                 let totalBytes = preparedBody.images.reduce(Int64(0)) { $0 + Int64($1.data.count) } + attachmentBytes
                 let replying = item.replyToMessageID != nil
-                if let replyID = item.replyToMessageID, Trust.numericID(replyID) == nil { throw MailFailure.response }
-                if let parent = item.inReplyTo, MailAddresses.safeHeaderValue(parent) == nil { throw MailFailure.response }
-                if replying, item.inReplyTo == nil, let source = item.replySource {
+                if let providerReplyID, item.inReplyTo == nil, let source = item.replySource {
                     failureStage = "读取回复关联"
-                    guard let replyID = item.replyToMessageID, Trust.numericID(replyID) != nil else { throw MailFailure.response }
                     guard source.accountID == account.id, source.remoteID == context.remoteID,
-                          source.origin == context.origin, source.id == replyID else { throw MailFailure.auth }
+                          source.origin == context.origin, source.id == providerReplyID else { throw MailFailure.auth }
                     if let headers = try? await api.oauthHeaders(source, credential: credential) {
                         try checkSendContext()
                         let parent = MailAddresses.safeHeaderValue(headers["message-id"])
@@ -3041,8 +3270,8 @@ enum ListFilter: Int, CaseIterable, Identifiable {
                 }
                 var oauthAttachments = inlineBody.attachments
                 failureStage = "上传附件"
-                for file in attachmentFiles {
-                    let data = try Data(contentsOf: file)
+                for (file, snapshot) in attachmentFiles {
+                    let data = try outboxStore.readAttachment(file, snapshot: snapshot)
                     let name = OutboxStore.attachmentName(file)
                     try checkSendContext()
                     uploadIndex += 1
@@ -3075,17 +3304,10 @@ enum ListFilter: Int, CaseIterable, Identifiable {
                 ]
                 if !oauthAttachments.isEmpty { payload["attachments"] = oauthAttachments }
                 if item.priority != 3 { payload["priority"] = item.priority == 1 ? "high" : "low" }
-                if replying { payload["action"] = "reply" }
                 if let inReplyTo = item.inReplyTo, !inReplyTo.isEmpty { payload["inReplyTo"] = inReplyTo }
                 if let ref = item.referencesHeader, !ref.isEmpty { payload["refHeader"] = ref }
-                let forwardSourceID: String? = {
-                    guard !replying, let source = item.forwardOf,
-                          source.accountID == account.id,
-                          source.remoteID == context.remoteID,
-                          source.origin == context.origin,
-                          let numeric = Trust.numericID(source.id) else { return nil }
-                    return numeric
-                }()
+                let forwardSourceID = item.providerForwardID(in: context)
+                let route = forwardSourceID.map(OutboxOAuthRoute.forward) ?? providerReplyID.map(OutboxOAuthRoute.reply) ?? .new
                 var diagnostic = try MailSendDiagnostic(body: payload, reply: replying, inlineImages: preparedBody.images.count,
                     ordinaryAttachments: attachmentFiles.count, uploadedBytes: uploadedBytes)
                 diagnostic.protocolKind = forwardSourceID != nil ? "zoho-oauth-rest-forward" : "zoho-oauth-rest"
@@ -3094,36 +3316,8 @@ enum ListFilter: Int, CaseIterable, Identifiable {
                 if var progress = uploadProgress[id] { progress.awaitingSend = true; uploadProgress[id] = progress }
                 guard outboxStore.update(id, { $0.postStarted = true; $0.sendDiagnostic = diagnostic }) else { throw MailFailure.response }
                 postStarted = true
-                let acknowledgedID: String
-                if let forwardID = forwardSourceID {
-                    var forwardPayload = payload
-                    forwardPayload["action"] = "forward"
-                    forwardPayload["forwardAddress"] = addresses.joined(separator: ",")
-                    do {
-                        acknowledgedID = try await ZohoOAuthManager.shared.sendMessage(
-                            body: forwardPayload,
-                            replyMessageID: forwardID,
-                            credential: credential
-                        )
-                    } catch is MailServerRejection {
-                        acknowledgedID = try await ZohoOAuthManager.shared.sendMessage(
-                            body: payload,
-                            replyMessageID: nil,
-                            credential: credential
-                        )
-                    } catch let mailError as MailFailure where [.rejected, .response, .network].contains(mailError) {
-                        acknowledgedID = try await ZohoOAuthManager.shared.sendMessage(
-                            body: payload,
-                            replyMessageID: nil,
-                            credential: credential
-                        )
-                    }
-                } else {
-                    acknowledgedID = try await ZohoOAuthManager.shared.sendMessage(
-                        body: payload,
-                        replyMessageID: replying ? item.replyToMessageID : nil,
-                        credential: credential
-                    )
+                let acknowledgedID = try await route.submit(payload, to: addresses) { body, messageID in
+                    try await ZohoOAuthManager.shared.sendMessage(body: body, replyMessageID: messageID, credential: credential)
                 }
                 guard finishAcknowledgedSend(item, messageID: acknowledgedID, context: context) else { return }
                 if let source = item.replySource {
@@ -3180,27 +3374,18 @@ enum ListFilter: Int, CaseIterable, Identifiable {
             sendAuthRequiredAccounts.remove(account.id)
             try checkSendContext()
             guard context.messageReference() != nil else { throw MailFailure.folder }
-            let addresses = MailAddresses.validated(item.to) ?? []
-            let copies = MailAddresses.validated(item.cc) ?? []
-            let blind = MailAddresses.validated(item.bcc) ?? []
-            guard !addresses.isEmpty, context.accountID == item.accountID else { throw MailFailure.rejected }
+            guard context.accountID == item.accountID else { throw MailFailure.rejected }
             // Reject revoked aliases, malformed bare identities and bad names
             // before uploads or send. Never fall back to another account/name.
             _ = try MailSenderWire.fromAddress(item: item, allowedAddresses: context.addresses)
-            let attachmentFiles = outboxStore.attachments(id)
             let fileCount = preparedBody.images.count + attachmentFiles.count
-            let attachmentBytes = try attachmentFiles.reduce(Int64(0)) { total, file in
-                total + Int64(try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
-            }
+            let attachmentBytes = attachmentFiles.reduce(Int64(0)) { $0 + Int64($1.snapshot.byteCount) }
             let totalBytes = preparedBody.images.reduce(Int64(0)) { $0 + Int64($1.data.count) } + attachmentBytes
             let replying = item.replyToMessageID != nil
-            if let replyID = item.replyToMessageID, Trust.numericID(replyID) == nil { throw MailFailure.response }
-            if let parent = item.inReplyTo, MailAddresses.safeHeaderValue(parent) == nil { throw MailFailure.response }
-            if replying, item.inReplyTo == nil, let source = item.replySource {
+            if let providerReplyID, item.inReplyTo == nil, let source = item.replySource {
                 failureStage = "读取回复关联"
-                guard let replyID = item.replyToMessageID, Trust.numericID(replyID) != nil else { throw MailFailure.response }
                 guard source.accountID == account.id, source.remoteID == context.remoteID,
-                      source.origin == context.origin, source.id == replyID else { throw MailFailure.auth }
+                      source.origin == context.origin, source.id == providerReplyID else { throw MailFailure.auth }
                 let headers: [String: String]
                 if let credential = ZohoOAuthCredential.find(email: context.email),
                    credential.accountID == source.remoteID,
@@ -3214,11 +3399,9 @@ enum ListFilter: Int, CaseIterable, Identifiable {
                 item.inReplyTo = parent; item.referencesHeader = MailAddresses.safeHeaderValue(headers["references"])
                 guard outboxStore.update(id, { $0.inReplyTo = parent; $0.referencesHeader = item.referencesHeader; $0.replySource = source }) else { throw MailFailure.response }
             }
-            // A legacy job without a source locator, or mail whose headers lack
-            // Message-ID, must retain the remote-ID reply route.
             // Preserve the documented remote-ID reply route as a complete
-            // transaction; never invent a private dmailid/mymid or mix schemas.
-            let publicReplyFallback = replying && item.inReplyTo == nil
+            // transaction for a confirmed same-account source with no RFC ID.
+            let publicReplyFallback = providerReplyID != nil && item.inReplyTo == nil
             failureStage = "获取上传配置"
             let domains = fileCount > 0 && !publicReplyFallback ? try await api.officialDomains(context: context, store: session.store, browser: session.webView) : nil
             try checkSendContext()
@@ -3265,8 +3448,8 @@ enum ListFilter: Int, CaseIterable, Identifiable {
             try checkSendContext()
             var uploads: [MailOfficialProtocol.UploadedFile] = []
             failureStage = "上传附件"
-            for file in attachmentFiles {
-                let data = try Data(contentsOf: file)
+            for (file, snapshot) in attachmentFiles {
+                let data = try outboxStore.readAttachment(file, snapshot: snapshot)
                 let name = OutboxStore.attachmentName(file)
                 try checkSendContext()
                 let update = progress(name, bytes: Int64(data.count))
@@ -3293,10 +3476,7 @@ enum ListFilter: Int, CaseIterable, Identifiable {
             let sendDiagnostic: MailSendDiagnostic
             let transmit: @MainActor () async throws -> String?
             if publicReplyFallback {
-                guard let replyID = item.replyToMessageID, Trust.numericID(replyID) != nil else { throw MailFailure.response }
-                let reference = MailMessage(accountID: account.id, remoteID: context.remoteID,
-                    folderID: context.inbox?.id ?? "0", id: replyID, origin: context.origin,
-                    subject: item.subject, sender: item.from, preview: "", date: Date(), attachment: false, unread: false)
+                guard let reference = item.replySource else { throw MailFailure.response }
                 var payload: [String: Any] = ["action": "reply", "fromAddress": from, "toAddress": addresses.joined(separator: ","),
                     "ccAddress": copies.joined(separator: ","), "bccAddress": blind.joined(separator: ","), "subject": Trust.text(item.subject, limit: 1000),
                     "content": finalHTML, "mailFormat": "html", "encoding": "UTF-8", "askReceipt": item.receipt ? "yes" : "no"]
@@ -3365,7 +3545,10 @@ enum ListFilter: Int, CaseIterable, Identifiable {
             let smtpFailure = error as? SMTPSendFailure
             if let smtpFailure { failureStage = smtpFailure.stage.rawValue }
             let rejected = smtpFailure.map { !$0.acceptanceUncertain } ?? (!postStarted || imageFailure != nil || serverFailure?.definitelyRejected == true || (failure.map { [.auth, .rate, .rejected, .folder].contains($0) } ?? false))
-            let failureLabel = failureStage + "：" + (smtpFailure?.label ?? (error as? MailTrackingFailure)?.errorDescription ?? officialFailure?.label ?? responseFailure?.label ?? serverFailure?.label ?? uploadFailure?.label ?? imageFailure?.label ?? failure?.label ?? MailFailure.network.label)
+            let localFailure = (error as? OutboxAttachmentError)?.errorDescription ?? (error as? MailTrackingFailure)?.errorDescription
+            let providerFailure = officialFailure?.label ?? responseFailure?.label ?? serverFailure?.label ?? uploadFailure?.label
+            let reason = smtpFailure?.label ?? localFailure ?? providerFailure ?? imageFailure?.label ?? failure?.label
+            let failureLabel = failureStage + "：" + (reason ?? MailFailure.network.label)
             let saved = outboxStore.update(id) {
                 $0.state = rejected ? "failed" : "uncertain"
                 if smtpFailure != nil, rejected { $0.postStarted = false }

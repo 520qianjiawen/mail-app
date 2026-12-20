@@ -112,6 +112,9 @@ import Foundation
         require(!internalError.definitelyRejected, "send POST 5xx is uncertain and cannot be retried blindly")
         require(internalError.label.contains("发送结果尚未确认") && !internalError.label.contains("未接受"),
                 "server error wording never claims a definite rejection")
+        let timeout = MailServerRejection(http: 408, body: [:])
+        require(!timeout.definitelyRejected && timeout.label.contains("发送结果尚未确认"),
+                "a timed-out request must not look like confirmed rejection")
         let moreInfoError = MailServerRejection(http: 500, body: ["status": ["code": 500], "data": ["moreInfo": "The input passed is invalid"]])
         require(moreInfoError.reason == "input" && !moreInfoError.definitelyRejected && moreInfoError.responseFields?["data.moreInfo"] == "string",
                 "documented moreInfo drives a safe category without changing uncertain 5xx semantics")

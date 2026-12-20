@@ -13,6 +13,9 @@ enum IMAPClientError: LocalizedError {
     case mailboxUnavailable
     case sameMailbox
     case invalidMutationUID
+    case staleMailbox
+    case notEmpty
+    case unsafePurgeFolder
 
     var safeMutationMessage: String? {
         switch self {
@@ -22,6 +25,9 @@ enum IMAPClientError: LocalizedError {
         case .mailboxUnavailable: return "找不到邮件文件夹，请刷新后重试"
         case .sameMailbox: return "邮件已在目标文件夹"
         case .invalidMutationUID: return "邮件编号无效，请刷新后重试"
+        case .staleMailbox: return "邮件文件夹身份已变更，请刷新后重新选择邮件"
+        case .notEmpty: return "服务器仍有邮件未清除，请刷新后查看"
+        case .unsafePurgeFolder: return "服务器未确认这个文件夹是回收站或垃圾邮件，未永久删除邮件"
         default: return nil
         }
     }
@@ -34,7 +40,7 @@ enum IMAPClientError: LocalizedError {
         case .commandFailed(let msg): return "IMAP 操作失败：\(msg)"
         case .protocolError(let msg): return "IMAP 协议解析失败：\(msg)"
         case .trashUnavailable, .scopedDeleteUnsupported, .scopedMoveUnsupported,
-             .mailboxUnavailable, .sameMailbox, .invalidMutationUID:
+             .mailboxUnavailable, .sameMailbox, .invalidMutationUID, .staleMailbox, .notEmpty, .unsafePurgeFolder:
             return safeMutationMessage
         }
     }
@@ -44,7 +50,7 @@ enum IMAPClientError: LocalizedError {
 /// Mail Lite's `Trust.numericID` invariant across cache, view windows, and actions.
 enum IMAPFolderID {
     static func make(_ mailboxName: String) -> String {
-        let digest = SHA256.hash(data: Data(mailboxName.utf8))
+        let digest = SHA256.hash(data: Data((mailboxName.uppercased() == "INBOX" ? "INBOX" : mailboxName).utf8))
         var value: UInt64 = 0
         for byte in digest.prefix(7) {
             value = (value << 8) | UInt64(byte)
@@ -143,6 +149,51 @@ final class IMAPConnection {
             throw IMAPClientError.commandFailed(resp.text.isEmpty ? resp.status : resp.text)
         }
         return resp
+    }
+
+    /// IMAP quoted strings are ASCII. Use synchronizing literals for UTF-8.
+    func command(_ fragments: [String], literals: [String]) async throws -> Response {
+        guard fragments.count == literals.count + 1 else { throw IMAPClientError.protocolError("请求格式无效") }
+        let tag = nextTag()
+        var prefix = "\(tag) \(fragments[0])"
+        for (index, literal) in literals.enumerated() {
+            let bytes = Data(literal.utf8)
+            try await conn.writeLine(prefix + "{\(bytes.count)}")
+            while true {
+                let line = try await conn.readLine()
+                if line.hasPrefix("+") { break }
+                if line.hasPrefix("\(tag) ") || line.uppercased().hasPrefix("* BYE") {
+                    throw IMAPClientError.commandFailed(line)
+                }
+            }
+            try await conn.write(bytes)
+            prefix = fragments[index + 1]
+        }
+        try await conn.writeLine(prefix)
+        let response = try await readResponse(for: tag)
+        guard response.status == "OK" else { throw IMAPClientError.commandFailed(response.text) }
+        return response
+    }
+
+    static func mailboxUIDValidity(lines: [String], taggedText: String) -> UInt32? {
+        let prefix = "[UIDVALIDITY "
+        let responses = lines.compactMap { $0.uppercased().hasPrefix("* OK ") ? String($0.dropFirst(5)) : nil } + [taggedText]
+        var values = Set<UInt32>()
+        for response in responses where response.uppercased().hasPrefix(prefix) {
+            guard let end = response.firstIndex(of: "]"), let value = UInt32(response[..<end].dropFirst(prefix.count)), value > 0 else { return nil }
+            values.insert(value)
+        }
+        return values.count == 1 ? values.first : nil
+    }
+
+    @discardableResult
+    func selectMailbox(_ mailbox: String, writable: Bool = false, expectedUIDValidity: UInt32? = nil) async throws -> UInt32 {
+        guard IMAPClient.usableMailbox(mailbox) else { throw IMAPClientError.mailboxUnavailable }
+        let response = try await command("\(writable ? "SELECT" : "EXAMINE") \(Self.quote(mailbox))")
+        guard let version = Self.mailboxUIDValidity(lines: response.untaggedLines, taggedText: response.text),
+              expectedUIDValidity == nil || expectedUIDValidity == version else { throw IMAPClientError.staleMailbox }
+        if writable, response.text.uppercased().hasPrefix("[READ-ONLY]") { throw IMAPClientError.mailboxUnavailable }
+        return version
     }
 
     func connectAndLogin(config: IMAPSMTPConfig, password: String) async throws {
@@ -298,63 +349,99 @@ enum IMAPClient {
         let rawName: String
         let displayName: String
         let flags: Set<String>
+        let delimiter: Character?
     }
 
-    private static func parseListLine(_ line: String) -> RawMailbox? {
-        guard line.uppercased().hasPrefix("* LIST ") else { return nil }
-        guard let openParen = line.firstIndex(of: "("),
+    private static func parseListLine(_ line: String, literal: Data?) -> RawMailbox? {
+        guard line.uppercased().hasPrefix("* LIST "),
+              let openParen = line.firstIndex(of: "("),
               let closeParen = line[openParen...].firstIndex(of: ")") else { return nil }
-        let flagText = String(line[line.index(after: openParen)..<closeParen])
-        let flags = Set(flagText.components(separatedBy: .whitespaces).filter { !$0.isEmpty }.map { $0.lowercased() })
-        if flags.contains("\\noselect") { return nil }
-
+        let flags = Set(line[line.index(after: openParen)..<closeParen].split(whereSeparator: \.isWhitespace).map { $0.lowercased() })
+        guard !flags.contains("\\noselect"), !flags.contains("\\nonexistent") else { return nil }
         var rest = String(line[line.index(after: closeParen)...]).trimmingCharacters(in: .whitespaces)
-        // Skip hierarchy delimiter (NIL or "x")
+        func quotedString() -> String? {
+            guard rest.first == "\"" else { return nil }
+            var decoded = "", escaped = false
+            for index in rest.indices.dropFirst() {
+                let c = rest[index]
+                if escaped { decoded.append(c); escaped = false }
+                else if c == "\\" { escaped = true }
+                else if c == "\"" {
+                    rest = String(rest[rest.index(after: index)...]).trimmingCharacters(in: .whitespaces)
+                    return decoded
+                } else { decoded.append(c) }
+            }
+            return nil
+        }
+        var delimiter: Character?
         if rest.uppercased().hasPrefix("NIL ") {
             rest = String(rest.dropFirst(4)).trimmingCharacters(in: .whitespaces)
-        } else if rest.hasPrefix("\"") {
-            var idx = rest.index(after: rest.startIndex)
-            while idx < rest.endIndex {
-                if rest[idx] == "\\" {
-                    idx = rest.index(after: idx)
-                    if idx < rest.endIndex { idx = rest.index(after: idx) }
-                } else if rest[idx] == "\"" {
-                    idx = rest.index(after: idx)
-                    break
-                } else {
-                    idx = rest.index(after: idx)
-                }
-            }
-            rest = String(rest[idx...]).trimmingCharacters(in: .whitespaces)
-        }
-        guard !rest.isEmpty else { return nil }
-        var rawName = rest
-        if rawName.hasPrefix("\"") && rawName.hasSuffix("\"") && rawName.count >= 2 {
-            rawName = String(rawName.dropFirst().dropLast())
-                .replacingOccurrences(of: "\\\"", with: "\"")
-                .replacingOccurrences(of: "\\\\", with: "\\")
-        }
-        let decoded = decodeModifiedUTF7(rawName)
-        return RawMailbox(rawName: rawName, displayName: decoded, flags: flags)
+        } else if let separator = quotedString(), separator.count == 1 {
+            delimiter = separator.first
+        } else { return nil }
+        let name: String
+        if rest.hasPrefix("{"), let literal, let decoded = String(data: literal, encoding: .utf8) { name = decoded }
+        else if rest.hasPrefix("\"") {
+            guard let decoded = quotedString() else { return nil }
+            name = decoded
+        } else { name = String(rest.prefix(while: { !$0.isWhitespace })) }
+        guard usableMailbox(name) else { return nil }
+        return RawMailbox(rawName: name, displayName: decodeModifiedUTF7(name), flags: flags, delimiter: delimiter)
     }
 
-    private static func mapSystemRole(raw: RawMailbox) -> String? {
-        let lower = raw.displayName.lowercased()
-        let lastComponent = lower.components(separatedBy: CharacterSet(charactersIn: "/.")).last ?? lower
-        if raw.rawName.uppercased() == "INBOX" || raw.flags.contains("\\inbox") { return "Inbox" }
-        if raw.flags.contains("\\sent") { return "Sent" }
-        if raw.flags.contains("\\drafts") { return "Drafts" }
-        if raw.flags.contains("\\trash") { return "Trash" }
-        if raw.flags.contains("\\junk") { return "Spam" }
+    private static let alternateRoles: [String: Set<String>] = [
+        "Sent": ["sent", "sent messages", "sent items", "sent mail", "已发送"],
+        "Drafts": ["drafts", "draft", "草稿", "草稿箱"],
+        "Trash": ["trash", "deleted", "deleted items", "deleted messages", "bin", "已删除", "废纸篓", "回收站"],
+        "Spam": ["junk", "spam", "junk e-mail", "junk email", "bulk mail", "垃圾邮件", "广告邮件"],
+        "Archive": ["archive", "archives", "归档"]
+    ]
 
-        switch lastComponent {
-        case "inbox", "收件箱": return "Inbox"
-        case "sent", "sent messages", "sent items", "sent mail", "已发送": return "Sent"
-        case "drafts", "draft", "草稿", "草稿箱": return "Drafts"
-        case "trash", "deleted", "deleted items", "deleted messages", "bin", "已删除", "废纸篓", "回收站": return "Trash"
-        case "junk", "spam", "junk e-mail", "junk email", "bulk mail", "垃圾邮件", "广告邮件": return "Spam"
-        default: return nil
+    static func folders(from entries: [(line: String, literal: Data?)]) -> [MailFolder] {
+        var seen = Set<String>()
+        var boxes = entries.compactMap { parseListLine($0.line, literal: $0.literal) }.filter {
+            !$0.flags.contains("\\all") && seen.insert(IMAPFolderID.make($0.rawName)).inserted
         }
+        if !boxes.contains(where: { $0.rawName.uppercased() == "INBOX" }) {
+            boxes.insert(.init(rawName: "INBOX", displayName: "INBOX", flags: [], delimiter: nil), at: 0)
+        }
+        var roles: [String: String] = [:]
+        let explicit = ["Sent": "\\sent", "Drafts": "\\drafts", "Trash": "\\trash", "Spam": "\\junk", "Archive": "\\archive"]
+        let specialFlags = Set(explicit.values)
+        for (role, flag) in explicit {
+            let candidates = boxes.filter { $0.flags.contains(flag) && $0.rawName.uppercased() != "INBOX" }
+            let fallback = boxes.filter { box in
+                box.rawName.uppercased() != "INBOX" && box.flags.isDisjoint(with: specialFlags) &&
+                (box.delimiter.map { !box.rawName.contains($0) } ?? true) &&
+                !box.rawName.contains("/") && alternateRoles[role]?.contains(box.displayName.lowercased()) == true
+            }
+            let eligible = candidates.isEmpty ? fallback : candidates
+            if eligible.count == 1, eligible[0].flags.intersection(specialFlags).count <= 1 {
+                roles[eligible[0].rawName] = role
+            }
+        }
+        return boxes.map { box in
+            let role = box.rawName.uppercased() == "INBOX" ? "Inbox" : roles[box.rawName]
+            let leaf = box.delimiter.flatMap { box.displayName.split(separator: $0).last }.map(String.init) ?? box.displayName
+            let verified = role == "Inbox" || role.flatMap { explicit[$0] }.map { box.flags.contains($0) } == true
+            return MailFolder(id: IMAPFolderID.make(box.rawName), name: role == "Archive" ? "归档" : (role ?? leaf),
+                              path: "/" + (role ?? box.displayName), type: box.rawName,
+                              imapSystemRole: role ?? "", imapRoleVerified: verified)
+        }
+    }
+
+    static func usableMailbox(_ name: String) -> Bool {
+        !name.isEmpty && !name.utf8.contains(where: { $0 == 0 || $0 == 10 || $0 == 13 })
+    }
+
+    private static func listFolders(_ client: IMAPConnection) async throws -> [MailFolder] {
+        let listResp: IMAPConnection.Response
+        if client.capabilities.contains("SPECIAL-USE") {
+            listResp = try await client.command("LIST \"\" \"*\" RETURN (SPECIAL-USE)")
+        } else {
+            listResp = try await client.command("LIST \"\" \"*\"")
+        }
+        return folders(from: listResp.entries)
     }
 
     static func discover(account: MailAccount, config: IMAPSMTPConfig, password: String) async throws -> MailboxSession {
@@ -362,45 +449,15 @@ enum IMAPClient {
         defer { client.close() }
         try await client.connectAndLogin(config: config, password: password)
 
-        let listResp = try await client.command("LIST \"\" \"*\"")
-        var rawBoxes = listResp.untaggedLines.compactMap(parseListLine)
-        if !rawBoxes.contains(where: { $0.rawName.uppercased() == "INBOX" }) {
-            rawBoxes.insert(RawMailbox(rawName: "INBOX", displayName: "INBOX", flags: ["\\inbox"]), at: 0)
-        }
-
-        var assignedRoles = Set<String>()
-        var folders: [MailFolder] = []
-        for box in rawBoxes {
-            // Skip Gmail "[Gmail]/All Mail" or "[Gmail]" container duplicates if role already assigned
-            if box.flags.contains("\\all") { continue }
-            var role = mapSystemRole(raw: box)
-            if let r = role, assignedRoles.contains(r) {
-                role = nil
-            } else if let r = role {
-                assignedRoles.insert(r)
-            }
-            let id = IMAPFolderID.make(box.rawName)
-            let path: String
-            let displayTitle: String
-            if let role {
-                path = "/\(role)"
-                displayTitle = role
-            } else {
-                let cleanPath = box.displayName.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-                path = "/" + cleanPath
-                displayTitle = cleanPath.components(separatedBy: CharacterSet(charactersIn: "/.")).last ?? cleanPath
-            }
-            // Store raw IMAP mailbox name in `type` so all subsequent IMAP commands use the exact server name.
-            var folder = MailFolder(id: id, name: displayTitle, path: path, type: box.rawName)
-            if role == "Inbox" || role == "Drafts" || role == "Spam" {
-                if let status = try? await client.command("STATUS \(IMAPConnection.quote(box.rawName)) (MESSAGES UNSEEN)") {
-                    for line in status.untaggedLines where line.uppercased().contains("STATUS") {
-                        if let unseen = extractNumber(after: "UNSEEN", in: line) { folder.unread = unseen }
-                        if let total = extractNumber(after: "MESSAGES", in: line) { folder.total = total }
-                    }
+        var folders = try await listFolders(client)
+        for index in folders.indices where ["Inbox", "Drafts", "Spam"].contains(folders[index].systemName) {
+            let mailbox = IMAPConnection.quote(folders[index].type)
+            if let status = try? await client.command("STATUS \(mailbox) (MESSAGES UNSEEN)") {
+                for line in status.untaggedLines where line.uppercased().contains("STATUS") {
+                    if let unseen = extractNumber(after: "UNSEEN", in: line) { folders[index].unread = unseen }
+                    if let total = extractNumber(after: "MESSAGES", in: line) { folders[index].total = total }
                 }
             }
-            folders.append(folder)
         }
 
         await client.logout()
@@ -436,8 +493,7 @@ enum IMAPClient {
         defer { client.close() }
         try await client.connectAndLogin(config: config, password: password)
 
-        let mailbox = folder.type.isEmpty ? "INBOX" : folder.type
-        _ = try await client.command("EXAMINE \(IMAPConnection.quote(mailbox))")
+        let validity = try await client.selectMailbox(folder.type)
 
         let searchCriteria: String
         switch filter {
@@ -447,20 +503,12 @@ enum IMAPClient {
         }
 
         let searchResp = try await client.command("UID SEARCH \(searchCriteria)")
-        var uids: [UInt64] = []
-        for line in searchResp.untaggedLines where line.uppercased().hasPrefix("* SEARCH") {
-            let parts = line.dropFirst("* SEARCH".count).split(separator: " ")
-            for part in parts {
-                if let uid = UInt64(part) { uids.append(uid) }
-            }
-        }
-        // Newest first (descending UID order)
-        uids.sort(by: >)
+        let uids = try searchUIDs(searchResp.untaggedLines)
 
         let zeroBasedStart = max(0, start - 1)
         guard zeroBasedStart < uids.count else {
             await client.logout()
-            return InboxPage(messages: [], remoteID: context.remoteID, folderID: folder.id, next: start, more: false, email: context.email, mailbox: context)
+            return InboxPage(messages: [], remoteID: context.remoteID, folderID: folder.id, next: start, more: false, email: context.email, mailbox: context, imapUIDValidity: validity)
         }
 
         let pageEnd = min(uids.count, zeroBasedStart + limit)
@@ -474,7 +522,7 @@ enum IMAPClient {
             accountID: account.id,
             remoteID: context.remoteID,
             folderID: folder.id,
-            origin: context.origin
+            origin: context.origin, uidValidity: validity
         )
 
         await client.logout()
@@ -486,7 +534,7 @@ enum IMAPClient {
             next: start + slice.count,
             more: pageEnd < uids.count,
             email: context.email,
-            mailbox: context
+            mailbox: context, imapUIDValidity: validity
         )
     }
 
@@ -506,34 +554,19 @@ enum IMAPClient {
         defer { client.close() }
         try await client.connectAndLogin(config: config, password: password)
 
-        let mailbox = inbox.type.isEmpty ? "INBOX" : inbox.type
-        _ = try await client.command("EXAMINE \(IMAPConnection.quote(mailbox))")
-
-        let clean = query.replacingOccurrences(of: "\"", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-        let quoted = IMAPConnection.quote(clean)
+        let validity = try await client.selectMailbox(inbox.type)
+        let plan = try searchPlan(query)
         let searchResp: IMAPConnection.Response
-        if clean.unicodeScalars.allSatisfy({ $0.value < 128 }) {
-            searchResp = try await client.command("UID SEARCH OR OR SUBJECT \(quoted) FROM \(quoted) TEXT \(quoted)")
+        if plan.literals.isEmpty {
+            searchResp = try await client.command(plan.fragments[0])
         } else {
-            do {
-                searchResp = try await client.command("UID SEARCH CHARSET UTF-8 OR SUBJECT \(quoted) FROM \(quoted)")
-            } catch {
-                await client.logout()
-                return InboxPage(messages: [], remoteID: context.remoteID, folderID: inbox.id, next: start, more: false, email: context.email, mailbox: context)
-            }
+            searchResp = try await client.command(plan.fragments, literals: plan.literals)
         }
-
-        var uids: [UInt64] = []
-        for line in searchResp.untaggedLines where line.uppercased().hasPrefix("* SEARCH") {
-            for part in line.dropFirst("* SEARCH".count).split(separator: " ") {
-                if let uid = UInt64(part) { uids.append(uid) }
-            }
-        }
-        uids.sort(by: >)
+        let uids = try searchUIDs(searchResp.untaggedLines)
         let zeroStart = max(0, start - 1)
         guard zeroStart < uids.count else {
             await client.logout()
-            return InboxPage(messages: [], remoteID: context.remoteID, folderID: inbox.id, next: start, more: false, email: context.email, mailbox: context)
+            return InboxPage(messages: [], remoteID: context.remoteID, folderID: inbox.id, next: start, more: false, email: context.email, mailbox: context, imapUIDValidity: validity)
         }
         let end = min(uids.count, zeroStart + limit)
         let slice = Array(uids[zeroStart..<end])
@@ -543,7 +576,7 @@ enum IMAPClient {
             accountID: account.id,
             remoteID: context.remoteID,
             folderID: inbox.id,
-            origin: context.origin
+            origin: context.origin, uidValidity: validity
         )
         await client.logout()
         return InboxPage(
@@ -553,8 +586,66 @@ enum IMAPClient {
             next: start + slice.count,
             more: end < uids.count,
             email: context.email,
-            mailbox: context
+            mailbox: context, imapUIDValidity: validity
         )
+    }
+
+    static func searchPlan(_ query: String) throws -> (fragments: [String], literals: [String]) {
+        let raw = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let term = MailContextSearch.parse(raw)
+        let value = term?.literal ?? raw
+        guard !value.isEmpty, value.utf8.count <= 4096,
+              !value.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+            throw MailFailure.response
+        }
+        let criteria: [String] = term.map { [$0.field.rawValue.uppercased() + " "] } ?? ["OR OR SUBJECT ", " FROM ", " TEXT "]
+        if value.unicodeScalars.allSatisfy({ $0.isASCII }) {
+            return (["UID SEARCH " + criteria.map { $0 + IMAPConnection.quote(value) }.joined()], [])
+        }
+        var fragments = criteria
+        fragments[0] = "UID SEARCH CHARSET UTF-8 " + fragments[0]
+        return (fragments + [""], Array(repeating: value, count: criteria.count))
+    }
+
+    static func searchUIDs(_ lines: [String]) throws -> [UInt32] {
+        var ids = Set<UInt32>()
+        var hasResponse = false
+        for line in lines {
+            if line.uppercased() == "* SEARCH" || line.uppercased().hasPrefix("* SEARCH ") {
+                hasResponse = true
+                for token in line.dropFirst("* SEARCH".count).split(whereSeparator: \.isWhitespace) {
+                    if token.hasPrefix("(") { break }
+                    guard let uid = UInt32(token), uid > 0 else { throw MailFailure.response }
+                    ids.insert(uid)
+                }
+            } else if line.uppercased().hasPrefix("* ESEARCH ") {
+                let fields = line.split(whereSeparator: \.isWhitespace)
+                guard let index = fields.firstIndex(where: { $0.uppercased() == "UID" }) else { continue }
+                hasResponse = true
+                if let all = fields[fields.index(after: index)...].firstIndex(where: { $0.uppercased() == "ALL" }) {
+                    let next = fields.index(after: all)
+                    guard next < fields.endIndex else { throw MailFailure.response }
+                    for item in fields[next].split(separator: ",", omittingEmptySubsequences: false) {
+                        let range = item.split(separator: ":", omittingEmptySubsequences: false)
+                        guard range.count == 1 || range.count == 2, let start = UInt32(range[0]), start > 0,
+                              let end = UInt32(range[range.count - 1]), end > 0,
+                              UInt64(max(start, end)) - UInt64(min(start, end)) <= 1_000_000, ids.count < 1_000_000
+                        else { throw MailFailure.response }
+                        ids.formUnion(min(start, end)...max(start, end))
+                    }
+                }
+            }
+        }
+        guard hasResponse else { throw MailFailure.response }
+        return ids.sorted(by: >)
+    }
+
+    static func validatedMessageUID(_ message: MailMessage, in folder: MailFolder) throws -> (id: UInt32, validity: UInt32) {
+        guard message.folderID == folder.id, usableMailbox(folder.type) else { throw IMAPClientError.mailboxUnavailable }
+        guard let validity = message.imapUIDValidity, validity > 0 else { throw IMAPClientError.staleMailbox }
+        guard !message.id.isEmpty, message.id.utf8.allSatisfy({ (48...57).contains($0) }),
+              let id = UInt32(message.id), id > 0 else { throw IMAPClientError.invalidMutationUID }
+        return (id, validity)
     }
 
     // MARK: - Fetch full message detail (MIME)
@@ -569,11 +660,14 @@ enum IMAPClient {
         defer { client.close() }
         try await client.connectAndLogin(config: config, password: password)
 
-        let mailbox = folder.type.isEmpty ? "INBOX" : folder.type
-        _ = try await client.command("EXAMINE \(IMAPConnection.quote(mailbox))")
-        let fetchResp = try await client.command("UID FETCH \(message.id) (BODY.PEEK[])")
+        let target = try validatedMessageUID(message, in: folder)
+        _ = try await client.selectMailbox(folder.type, expectedUIDValidity: target.validity)
+        let fetchResp = try await client.command("UID FETCH \(target.id) (UID BODY.PEEK[])")
 
-        guard let rawData = fetchResp.entries.first(where: { $0.literal != nil })?.literal else {
+        guard let rawData = fetchResp.entries.first(where: {
+            $0.line.uppercased().contains(" FETCH (") && $0.line.uppercased().contains("BODY[]") &&
+                extractNumber(after: "UID", in: $0.line) == Int(target.id)
+        })?.literal else {
             await client.logout()
             throw MailFailure.response
         }
@@ -591,11 +685,14 @@ enum IMAPClient {
         defer { client.close() }
         try await client.connectAndLogin(config: config, password: password)
 
-        let mailbox = folder.type.isEmpty ? "INBOX" : folder.type
-        _ = try await client.command("EXAMINE \(IMAPConnection.quote(mailbox))")
-        let fetchResp = try await client.command("UID FETCH \(message.id) (FLAGS BODY.PEEK[])")
+        let target = try validatedMessageUID(message, in: folder)
+        _ = try await client.selectMailbox(folder.type, expectedUIDValidity: target.validity)
+        let fetchResp = try await client.command("UID FETCH \(target.id) (UID FLAGS BODY.PEEK[])")
 
-        guard let rawData = fetchResp.entries.first(where: { $0.literal != nil })?.literal else {
+        guard let rawData = fetchResp.entries.first(where: {
+            $0.line.uppercased().contains(" FETCH (") && $0.line.uppercased().contains("BODY[]") &&
+                extractNumber(after: "UID", in: $0.line) == Int(target.id)
+        })?.literal else {
             await client.logout()
             throw MailFailure.response
         }
@@ -622,7 +719,7 @@ enum IMAPClient {
                 unread: message.unread, threadID: message.threadID, threadCount: message.threadCount,
                 flag: message.flag, archived: message.archived, pinned: message.pinned,
                 snoozedUntil: message.snoozedUntil, labels: message.labels,
-                fromAddress: message.fromAddress, status2: message.status2
+                fromAddress: message.fromAddress, status2: message.status2, imapUIDValidity: message.imapUIDValidity
             )
         }
 
@@ -658,11 +755,31 @@ enum IMAPClient {
         defer { client.close() }
         try await client.connectAndLogin(config: config, password: password)
 
+        var current = context
+        switch action {
+        case .trash, .move, .spam, .notSpam, .archive, .unarchive:
+            current.folders = try await listFolders(client)
+            if action == .trash {
+                // "Delete" on a previously ordinary folder must never turn into
+                // permanent deletion merely because its server role changed.
+                guard messages.allSatisfy({ message in
+                    let old = context.folders.first { $0.id == message.folderID }
+                    let live = current.folders.first { $0.id == message.folderID }
+                    return old != nil && live != nil && old?.systemName == live?.systemName
+                }) else { throw IMAPClientError.staleMailbox }
+            }
+        default: break
+        }
         let plans = try mutationPlans(
-            action: action, messages: messages, context: context, capabilities: client.capabilities
+            action: action, messages: messages, context: current, capabilities: client.capabilities
         )
         for plan in plans {
-            _ = try await client.command("SELECT \(IMAPConnection.quote(plan.mailbox))")
+            try await client.selectMailbox(plan.mailbox, writable: true, expectedUIDValidity: plan.uidValidity)
+        }
+        for plan in plans {
+            if plans.count > 1 {
+                try await client.selectMailbox(plan.mailbox, writable: true, expectedUIDValidity: plan.uidValidity)
+            }
             for command in plan.commands {
                 _ = try await client.command(command)
             }
@@ -672,6 +789,7 @@ enum IMAPClient {
 
     struct MutationPlan {
         let mailbox: String
+        let uidValidity: UInt32
         let commands: [String]
     }
 
@@ -688,19 +806,13 @@ enum IMAPClient {
         let canMove = rev2 || capabilities.contains("MOVE")
         let canExpungeUIDs = rev2 || capabilities.contains("UIDPLUS")
         let folders = context.folders
-        func usableMailbox(_ name: String) -> Bool {
-            !name.isEmpty && !name.utf8.contains(where: { $0 == 0 || $0 == 10 || $0 == 13 })
-        }
-
+        guard messages.allSatisfy({ $0.accountID == context.accountID && $0.remoteID == context.remoteID && $0.origin == context.origin })
+        else { throw MailFailure.auth }
         return try Dictionary(grouping: messages, by: \.folderID).sorted { $0.key < $1.key }.map { folderID, items in
-            guard let source = folders.first(where: { $0.id == folderID }), usableMailbox(source.type) else {
-                throw IMAPClientError.mailboxUnavailable
-            }
-            let ids = try items.map { item -> String in
-                guard !item.id.isEmpty, item.id.utf8.allSatisfy({ (48...57).contains($0) }),
-                      let uid = UInt32(item.id), uid > 0 else { throw IMAPClientError.invalidMutationUID }
-                return String(uid)
-            }
+            guard let source = folders.first(where: { $0.id == folderID }) else { throw IMAPClientError.mailboxUnavailable }
+            let targets = try items.map { try validatedMessageUID($0, in: source) }
+            guard let validity = targets.first?.validity, targets.allSatisfy({ $0.validity == validity }) else { throw IMAPClientError.staleMailbox }
+            let ids = targets.map { String($0.id) }
             let uidSet = ids.joined(separator: ",")
             let markDeleted = "UID STORE \(uidSet) +FLAGS.SILENT (\\Deleted)"
             let expunge = "UID EXPUNGE \(uidSet)"
@@ -729,6 +841,7 @@ enum IMAPClient {
                 commands = ["UID STORE \(uidSet) \(add ? "+" : "-")FLAGS.SILENT (\\Flagged)"]
             case .trash:
                 if source.systemName == "Trash" {
+                    guard source.imapRoleVerified == true else { throw IMAPClientError.unsafePurgeFolder }
                     guard canExpungeUIDs else { throw IMAPClientError.scopedDeleteUnsupported }
                     commands = [markDeleted, expunge]
                 } else {
@@ -744,11 +857,11 @@ enum IMAPClient {
             case .move(let id):
                 commands = try move(to: folders.first(where: { $0.id == id }))
             case .archive:
-                commands = try move(to: folders.first(where: { $0.name.lowercased() == "archive" || $0.name == "归档" }))
+                commands = try move(to: folders.first(where: { $0.systemName == "Archive" }))
             case .pin, .snooze, .label:
                 commands = []
             }
-            return MutationPlan(mailbox: source.type, commands: commands)
+            return MutationPlan(mailbox: source.type, uidValidity: validity, commands: commands)
         }
     }
 
@@ -796,10 +909,19 @@ enum IMAPClient {
         let client = try IMAPConnection(config: config)
         defer { client.close() }
         try await client.connectAndLogin(config: config, password: password)
-        _ = try await client.command("SELECT \(IMAPConnection.quote(mailbox))")
-        _ = try? await client.command("UID STORE 1:* +FLAGS.SILENT (\\Deleted)")
-        _ = try await client.command("EXPUNGE")
+        try await client.selectMailbox(mailbox, writable: true)
+        try await clearSelectedMailbox { try await client.command($0).untaggedLines }
         await client.logout()
+    }
+
+    static func clearSelectedMailbox(_ run: (String) async throws -> [String]) async throws {
+        let before = try await run("UID SEARCH ALL")
+        if !(try searchUIDs(before)).isEmpty {
+            _ = try await run("UID STORE 1:* +FLAGS.SILENT (\\Deleted)")
+            _ = try await run("EXPUNGE")
+            let after = try await run("UID SEARCH ALL")
+            guard try searchUIDs(after).isEmpty else { throw IMAPClientError.notEmpty }
+        }
     }
 
     // MARK: - FETCH header parsing
@@ -809,7 +931,7 @@ enum IMAPClient {
         accountID: String,
         remoteID: String,
         folderID: String,
-        origin: URL
+        origin: URL, uidValidity: UInt32
     ) -> [MailMessage] {
         var result: [MailMessage] = []
         for entry in entries {
@@ -851,7 +973,7 @@ enum IMAPClient {
                 preview: "",
                 date: date,
                 attachment: hasAttachment,
-                unread: unread
+                unread: unread, imapUIDValidity: uidValidity
             )
             message.flag = flagged ? "important" : "flag_not_set"
             message.fromAddress = fromAddress

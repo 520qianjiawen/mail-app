@@ -1,4 +1,4 @@
-# Mail Lite 0.4.74「Aurora」— 原生实现说明
+# Mail Lite「Aurora」— 原生实现说明
 
 Swift + SwiftUI + AppKit + 系统 WebKit；macOS 14+、Apple Silicon；不含 Electron / Node / Chromium。
 
@@ -50,9 +50,21 @@ Swift + SwiftUI + AppKit + 系统 WebKit；macOS 14+、Apple Silicon；不含 El
 ## 构建、测试与发布后清理
 
 ```sh
-bash native/test.sh         # 运行 API 测试与全部隔离自测套件
-bash native/build.sh        # 构建 dist/0.4.74/Mail Lite.app 并调用 test.sh 校验
-bash native/package-dmg.sh  # 生成 dist/Mail-Lite-0.4.74-arm64.dmg
+bash native/test.sh         # 运行 API、原生核心与 SMTP 隔离测试
+MAIL_LITE_EXTENDED_TESTS=1 bash native/test.sh  # 额外检查发件、同步及 AppKit/WebKit 流程
+bash native/build.sh        # 构建 dist/<version>/Mail Lite.app 并调用 test.sh 校验
+bash native/package-dmg.sh  # 生成 dist/Mail-Lite-<version>-arm64.dmg
 ```
 
+版本以仓库根目录的 `package.json` 为准。打包前会校验准备好的应用，旧版产物不会被当成当前版本。
+
 安装最新版本并生成对应 DMG 后，可运行 `python3 native/cleanup.py`（建议先 `--dry-run` 预览）将旧构建与历史安装包移至废纸篓并注销旧应用启动登记。
+
+
+## 本机 MCP 与凭据
+
+- MCP 默认关闭。旧版本升级后也需要在「设置 → MCP」生成或保存令牌，再手动启用；旧配置中的草稿、修改权限不会自动继续开放。
+- 只支持本机客户端。HTTP 客户端使用显示的回环地址，并设置 Authorization 为 Bearer 加空格及令牌；网页不能直接调用。使用 stdio 的本机客户端在服务器配置的 env 中设置 MAIL_LITE_MCP_TOKEN。设置只储存令牌校验值。「复制配置」会包含真实令牌，勿转发或提交到仓库；重新打开设置后，可输入原令牌或生成新令牌来再次复制。
+- 草稿、改状态分别确认开启；不提供自动发送。附件默认不落地，只有明确要求保存时才创建 15 分钟有效的私有临时文件，最多保留 10 份，每份不超过 25 MiB。关闭 MCP 会清除其临时副本；原邮件不受影响。
+- 邮箱密码、Zoho 刷新凭据和手填 Zoho 应用密钥由应用的本机加密凭据库保存，不是系统钥匙串。短期访问令牌仅保存在内存。已有 Zoho 应用密钥只在写入凭据库成功后才从旧设置清除。
+- 移除账号会清理本机登录凭据和缓存；账号有本机草稿或未处理的发件箱记录时会先要求处理，绝不默默丢弃。它不会删除服务端邮件或撤销服务端授权。

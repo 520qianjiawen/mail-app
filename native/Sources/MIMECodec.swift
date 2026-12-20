@@ -166,24 +166,13 @@ enum MIMECodec {
         return chunks.joined(separator: "\r\n ")
     }
 
-    static func formatAddressHeader(_ raw: String) -> String {
-        let parts = raw.split(whereSeparator: { $0 == "," || $0 == ";" })
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        return parts.map { part -> String in
-            if let lt = part.lastIndex(of: "<"), let gt = part.lastIndex(of: ">"), lt < gt {
-                let name = String(part[..<lt]).trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
-                let addr = String(part[part.index(after: lt)..<gt]).trimmingCharacters(in: .whitespaces)
-                if name.isEmpty { return addr }
-                let encoded = encodeHeaderValue(name)
-                if encoded.hasPrefix("=?") {
-                    return "\(encoded) <\(addr)>"
-                }
-                let escaped = encoded.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-                return "\"\(escaped)\" <\(addr)>"
-            }
-            return part
-        }.joined(separator: ", ")
+    static func formatAddressHeader(address: String, displayName: String?) -> String {
+        guard let name = displayName, !name.isEmpty else { return address }
+        if !name.unicodeScalars.allSatisfy({ $0.value >= 32 && $0.value < 127 }) {
+            return "\(encodeHeaderValue(name)) <\(address)>"
+        }
+        let escaped = name.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        return "\"\(escaped)\" <\(address)>"
     }
 
     // MARK: - RFC 5322 Date parsing / formatting
@@ -509,6 +498,7 @@ enum MIMECodec {
 
     static func build(
         from: String,
+        senderDisplayName: String? = nil,
         to: [String],
         cc: [String],
         subject: String,
@@ -526,7 +516,7 @@ enum MIMECodec {
         let plainText = MailHTML.plainText(html)
 
         var lines: [String] = []
-        lines.append("From: \(formatAddressHeader(from))")
+        lines.append("From: \(formatAddressHeader(address: from, displayName: senderDisplayName))")
         lines.append("To: \(to.joined(separator: ", "))")
         if !cc.isEmpty {
             lines.append("Cc: \(cc.joined(separator: ", "))")
@@ -536,7 +526,8 @@ enum MIMECodec {
         lines.append("Message-ID: \(messageID)")
         lines.append("MIME-Version: 1.0")
         lines.append("User-Agent: Mail Lite")
-        if let inReplyTo, !inReplyTo.isEmpty {
+        let references = MailAddresses.safeHeaderValue(references)
+        if let inReplyTo = MailAddresses.safeHeaderValue(inReplyTo) {
             lines.append("In-Reply-To: \(inReplyTo)")
             let refs = [references, inReplyTo].compactMap { $0?.nonEmpty }.joined(separator: " ")
             if !refs.isEmpty { lines.append("References: \(refs)") }
@@ -550,8 +541,8 @@ enum MIMECodec {
             lines.append("X-Priority: 5 (Lowest)")
             lines.append("Importance: Low")
         }
-        if receipt, let addr = MailAddresses.extract(from).first {
-            lines.append("Disposition-Notification-To: \(addr)")
+        if receipt {
+            lines.append("Disposition-Notification-To: \(from)")
         }
 
         let altBoundary = "ml_alt_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"

@@ -43,6 +43,7 @@ func runMailLocalSecretStoreTests(_ require: (Bool, String) -> Void) {
 
         let damagedVault = Data("not a vault".utf8)
         try damagedVault.write(to: vaultURL)
+        require((try? store.loadAllChecked(service: service)) == nil, "credential cleanup distinguishes unreadable vault from empty vault")
         require(!store.save(extra, service: service, account: "third") &&
                 !store.delete(service: service, account: "first"),
                 "a vault read failure after a successful read still blocks all writes")

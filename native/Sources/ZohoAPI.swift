@@ -117,13 +117,16 @@ import WebKit
         try await ZohoOAuthManager.shared.deleteRequest(path: "folders/\(id)", credential: credential)
     }
 
-    func oauthEmptyFolder(id: String, context: MailboxSession, credential: ZohoOAuthCredential) async throws {
+    static func emptyFolderUpdate(id: String, context: MailboxSession) throws -> (path: String, body: [String: String]) {
         guard Trust.numericID(id) != nil, context.folders.contains(where: { $0.id == id }) else { throw MailFailure.folder }
-        try await ZohoOAuthManager.shared.deleteRequest(
-            path: "folders/\(id)/messages",
-            query: ["expunge": "true"],
-            credential: credential
-        )
+        return ("folders/\(id)", ["mode": "emptyFolder"])
+    }
+
+    func oauthEmptyFolder(id: String, context: MailboxSession, credential: ZohoOAuthCredential) async throws {
+        let request = try Self.emptyFolderUpdate(id: id, context: context)
+        guard credential.accountID == context.remoteID,
+              context.origin.host?.lowercased() == "mail.\(credential.region.lowercased())" else { throw MailFailure.auth }
+        _ = try await ZohoOAuthManager.shared.putJSON(path: request.path, body: request.body, credential: credential)
     }
 
     func oauthDeleteForever(_ messages: [MailMessage], context: MailboxSession, credential: ZohoOAuthCredential) async throws {
@@ -163,7 +166,7 @@ import WebKit
         let token = try await csrf(store, origin: context.origin)
         let url = context.origin.appendingPathComponent("api/accounts/\(context.remoteID)/folders/\(id)")
         _ = try await browserRequest(url, csrf: token, browser: browser, method: "PUT",
-                                     body: ["folderName": Trust.text(name, limit: 80)])
+                                     body: ["mode": "rename", "folderName": Trust.text(name, limit: 80)])
     }
 
     func deleteFolder(id: String, context: MailboxSession,
@@ -187,11 +190,10 @@ import WebKit
             try await oauthEmptyFolder(id: id, context: context, credential: credential)
             return
         }
-        guard Trust.numericID(id) != nil, context.folders.contains(where: { $0.id == id }) else { throw MailFailure.folder }
+        let request = try Self.emptyFolderUpdate(id: id, context: context)
         let token = try await csrf(store, origin: context.origin)
-        let url = context.origin.appendingPathComponent("api/accounts/\(context.remoteID)/folders/\(id)/messages")
-            .appending(queryItems: [URLQueryItem(name: "expunge", value: "true")])
-        _ = try await browserRequest(url, csrf: token, browser: browser, method: "DELETE")
+        let url = context.origin.appendingPathComponent("api/accounts/\(context.remoteID)/\(request.path)")
+        _ = try await browserRequest(url, csrf: token, browser: browser, method: "PUT", body: request.body)
     }
 
     /// Permanent delete from Trash/Spam. The caller confirms with the user first.

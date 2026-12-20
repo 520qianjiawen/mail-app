@@ -42,6 +42,13 @@ struct IMAPSMTPConfig: Codable, Hashable, Sendable {
         return trimmed.isEmpty ? effectiveUsername : trimmed
     }
 
+    /// Preserve the link between this account ID and its mailbox data.
+    func sameIncomingMailbox(as other: IMAPSMTPConfig) -> Bool {
+        originURL == other.originURL && effectiveUsername == other.effectiveUsername &&
+            email.trimmingCharacters(in: .whitespacesAndNewlines)
+                .caseInsensitiveCompare(other.email.trimmingCharacters(in: .whitespacesAndNewlines)) == .orderedSame
+    }
+
     var originURL: URL {
         let cleanHost = imapHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let safeHost = cleanHost.isEmpty ? "imap.local" : cleanHost

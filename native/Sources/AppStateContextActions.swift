@@ -270,7 +270,7 @@ enum MailContextSearch: String {
         if account.isIMAPSMTP {
             let (config, password) = try imapCredentials(for: account)
             let context = try await mailbox(account)
-            guard let folder = context.folders.first(where: { $0.id == message.folderID }) ?? context.inbox else { throw MailFailure.folder }
+            let folder = try Self.imapSourceFolder(for: message, in: context)
             return try await IMAPClient.fetchRawMessage(message: message, folder: folder, config: config, password: password)
         }
         let context = try await mailbox(account)

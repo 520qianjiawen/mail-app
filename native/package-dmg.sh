@@ -1,11 +1,14 @@
 #!/bin/bash
 set -euo pipefail
-native_root="$(cd "$(dirname "$0")" && pwd)"
+native_root="$(cd "$(dirname "$0")" && pwd -P)"
 project_root="$(dirname "$native_root")"
-native_version="0.4.86"
+python="${MAIL_LITE_PYTHON:-python3}"
+source "$native_root/release-version.sh"
+native_version="$(mail_release_version "$project_root")"
 native_app="$project_root/dist/$native_version/Mail Lite.app"
 native_dmg="$project_root/dist/Mail-Lite-$native_version-arm64.dmg"
-python="${MAIL_LITE_PYTHON:-python3}"
+mail_verify_bundle_version "$native_app" "$native_version"
+codesign --verify --deep --strict "$native_app"
 native_stage="$(mktemp -d "$project_root/dist/native-dmg.XXXXXX")"
 native_payload="$native_stage/payload"
 native_mount="$native_stage/mount"
@@ -29,6 +32,7 @@ cleanup_stage() {
 trap cleanup_stage EXIT
 mkdir -p "$native_payload/.background" "$native_mount"
 ditto "$native_app" "$native_payload/Mail Lite.app"
+mail_verify_bundle_version "$native_payload/Mail Lite.app" "$native_version"
 ln -s /Applications "$native_payload/Applications"
 "$python" - "$native_payload/.background/install.png" "$native_version" <<'PY'
 from PIL import Image, ImageDraw, ImageFont
@@ -47,6 +51,7 @@ PY
 hdiutil create -volname 'Mail Lite' -srcfolder "$native_payload" -format UDRW "$native_stage/installer-rw.dmg" >/dev/null
 hdiutil attach "$native_stage/installer-rw.dmg" -noverify -nobrowse -mountpoint "$native_mount" >/dev/null
 native_mounted=1
+mail_verify_bundle_version "$native_mount/Mail Lite.app" "$native_version"
 # Finder layout is optional. The default packaging path also works while the
 # desktop is locked and never requires GUI scripting.
 if [[ "${MAIL_LITE_FINDER_LAYOUT:-0}" == "1" ]]; then
@@ -80,5 +85,7 @@ fi
 sync
 hdiutil detach "$native_mount" >/dev/null
 native_mounted=0
-hdiutil convert "$native_stage/installer-rw.dmg" -format UDZO -imagekey zlib-level=9 -ov -o "$native_dmg" >/dev/null
+hdiutil convert "$native_stage/installer-rw.dmg" -format UDZO -imagekey zlib-level=9 -o "$native_stage/verified.dmg" >/dev/null
+hdiutil verify "$native_stage/verified.dmg" >/dev/null
+mv -f -- "$native_stage/verified.dmg" "$native_dmg"
 printf '%s\n' "$native_dmg"

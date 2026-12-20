@@ -65,12 +65,15 @@ struct MailServerRejection: Error, Equatable, Codable {
 
     var label: String {
         let explanation: String
-        switch reason {
-        case "size": explanation = "Zoho 拒绝了内容大小，请检查正文、引用图片或附件"
-        case "input": explanation = "Zoho 拒绝了请求参数"
-        case "policy": explanation = "Zoho 限制了此操作，请检查账号发送权限"
-        case "server": explanation = "Zoho 服务器处理出错，发送结果尚未确认"
-        default: explanation = "Zoho 未接受此操作"
+        if !definitelyRejected {
+            explanation = "Zoho 发送结果尚未确认，请先核对已发送邮件"
+        } else {
+            switch reason {
+            case "size": explanation = "Zoho 拒绝了内容大小，请检查正文、引用图片或附件"
+            case "input": explanation = "Zoho 拒绝了请求参数"
+            case "policy": explanation = "Zoho 限制了此操作，请检查账号发送权限"
+            default: explanation = "Zoho 未接受此操作"
+            }
         }
         var codes = ["HTTP \(http)"]
         if let statusCode, statusCode != http { codes.append("状态 \(statusCode)") }

@@ -61,6 +61,7 @@ import Foundation
 }
 
 @MainActor func runMailMutationOrderTests(_ require: (Bool, String) -> Void) async {
+    await runMailIMAPClearTests(require)
     // UI intent ordering is established synchronously, but acknowledgements
     // remain server-first; the queue never applies an optimistic local read.
     do {

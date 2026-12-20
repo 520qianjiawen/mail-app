@@ -176,11 +176,12 @@ enum SMTPClient {
         let conn: TLSLineConnection
         do { conn = try await connectAndAuthenticate(config: config, password: password) }
         catch { throw SMTPSendFailure(stage: .session, error: error) }
-        defer { conn.close() }
+        var cleanupDeferred = false
+        defer { if !cleanupDeferred { conn.close() } }
 
         try await submitTransaction(
-            from: MailAddresses.extract(envelopeFrom).first ?? config.email,
-            recipients: recipients.map { MailAddresses.extract($0).first ?? $0 }.filter { !$0.isEmpty },
+            from: envelopeFrom,
+            recipients: recipients,
             rawMessage: rawMessage,
             issue: { line, expected in _ = try await command(conn, line, expected: expected) },
             write: { data in try await conn.write(data) },
@@ -190,7 +191,13 @@ enum SMTPClient {
             },
             beforeCommit: beforeCommit
         )
-        _ = try? await command(conn, "QUIT", expected: [221, 250])
+        // The final DATA reply accepted the mail; do not block persistence of
+        // that receipt on the server's reply to best-effort socket cleanup.
+        cleanupDeferred = true
+        Task {
+            defer { conn.close() }
+            _ = try? await command(conn, "QUIT", expected: [221, 250])
+        }
     }
 
     static func submitTransaction(
@@ -204,8 +211,12 @@ enum SMTPClient {
     ) async throws {
         var stage: SMTPSendStage = .sender
         do {
+            guard SenderIdentityPolicy.normalizedAddress(from) != nil else { throw MailFailure.rejected }
             try await issue("MAIL FROM:<\(from)>", [250])
             stage = .recipient
+            guard !recipients.isEmpty, recipients.allSatisfy({ SenderIdentityPolicy.normalizedAddress($0) != nil }) else {
+                throw MailFailure.rejected
+            }
             for recipient in recipients {
                 try await issue("RCPT TO:<\(recipient)>", [250, 251, 252])
             }

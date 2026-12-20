@@ -26,4 +26,17 @@ import Foundation
     let anotherAccount = MailboxSession(accountID: "other-profile", remoteID: row.remoteID, email: "other@example.test",
                                        origin: origin, folders: [source], addresses: [])
     require(rejected(anotherAccount), "the same IMAP folder ID in another account is not the source folder")
+    let zohoFolder = MailFolder(id: "123", name: "Trash", path: "/Trash", type: "")
+    let zoho = MailboxSession(accountID: "a", remoteID: "1", email: "owner@example.test",
+                              origin: URL(string: "https://mail.zoho.com")!, folders: [zohoFolder], addresses: [])
+    let request = try? MailAPI.emptyFolderUpdate(id: "123", context: zoho)
+    require(request?.path == "folders/123" && request?.body == ["mode": "emptyFolder"],
+            "Zoho empty-folder operation uses the official folder update resource and mode")
+    require((try? MailAPI.emptyFolderUpdate(id: "456", context: zoho)) == nil, "Zoho empty-folder rejects a missing folder")
+    do {
+        try MailAPI.validateExpectedAttachments(["attachments": []], message: row, metadata: [:])
+        require(false, "Known attachments cannot quietly become an empty manifest")
+    } catch {
+        require((error as? MailFailure) == .response, "Known attachments cannot quietly become an empty manifest")
+    }
 }

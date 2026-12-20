@@ -155,7 +155,7 @@ enum ZohoOAuthLogin {
     }
 
     /// Runs the full interactive Zoho OAuth login flow in an isolated ephemeral WebKit window
-    /// and persists the resulting credential in Keychain.
+    /// and returns a candidate without persisting it. Callers validate pending account identity first.
     @MainActor
     static func authenticate(
         clientID: String = ZohoOAuthAppConfig.clientID,
@@ -208,15 +208,14 @@ enum ZohoOAuthLogin {
             throw ZohoOAuthLoginError.accountDiscoveryFailed
         }
 
-        let credential = try ZohoOAuthStore.shared.save(ZohoOAuthCredential(
+        let credential = ZohoOAuthCredential(
             clientID: cid,
             clientSecret: csec,
             refreshToken: exchanged.refreshToken,
             accountID: accountID,
             email: email,
             region: region
-        ))
-        await ZohoOAuthManager.shared.primeToken(exchanged.accessToken, for: credential.email, expiresIn: exchanged.expiresIn)
+        )
         return ZohoOAuthLoginResult(credential: credential, accessToken: exchanged.accessToken, expiresIn: exchanged.expiresIn)
     }
 

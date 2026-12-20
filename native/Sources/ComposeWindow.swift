@@ -390,10 +390,14 @@ enum ComposeMode: String { case new, reply, replyAll, forward, edit }
         var item = queued
         item.html = snapshot.outgoingHTML
         do {
+            var manifest: [OutboxAttachment] = []
             for file in queuedAttachments {
-                _ = try state.outboxStore.importAttachment(file, id: item.id)
+                let copied = try state.outboxStore.importAttachment(file, id: item.id)
+                manifest.append(try state.outboxStore.attachmentSnapshot(URL(fileURLWithPath: copied)))
             }
+            item.attachmentManifest = manifest
         } catch {
+            state.outboxStore.releaseAttachments(item.id)
             status = "附件无法加入发送队列（单个文件上限 25 MB）"
             sending = false
             return
@@ -402,10 +406,12 @@ enum ComposeMode: String { case new, reply, replyAll, forward, edit }
         // acknowledged queue write may close the composer or start a transport.
         self.draft.state = "queued"; self.draft.queuedItemID = item.id
         guard await self.persistDraftFlushed() else {
+            state.outboxStore.releaseAttachments(item.id)
             self.draft.state = "editing"; self.draft.queuedItemID = nil
             self.sending = false; self.status = "草稿保存失败，邮件未发送"; return
         }
         guard state.enqueueSend(item) else {
+            state.outboxStore.releaseAttachments(item.id)
             self.draft.state = "editing"; self.draft.queuedItemID = nil
             _ = await self.persistDraftFlushed()
             self.sending = false

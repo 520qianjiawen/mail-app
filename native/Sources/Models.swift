@@ -18,6 +18,8 @@ struct MailAccount: Codable, Hashable, Sendable, Identifiable {
     var id: String, name: String, region: String
     var kind: MailAccountKind? = nil
     var imapSmtp: IMAPSMTPConfig? = nil
+    var oauthMailboxEmail: String? = nil
+    var oauthMailboxID: String? = nil
     var isIMAPSMTP: Bool { kind == .imapSmtp && imapSmtp != nil }
     var dataIdentifier: UUID {
         let hex = SHA256.hash(data: Data(("MailLite.Native." + id).utf8)).map { String(format: "%02x", $0) }.joined()
@@ -96,7 +98,12 @@ struct MailMessage: Codable, Sendable {
     var labels: [String]? = nil
     var fromAddress: String? = nil
     var status2: String? = nil
-    var key: String { "\(accountID):\(remoteID):\(folderID):\(id)" }
+    // A message UID is stable only within its mailbox generation.
+    var imapUIDValidity: UInt32? = nil
+    var key: String {
+        let base = "\(accountID):\(remoteID):\(folderID):\(id)"
+        return imapUIDValidity.map { "\(base):imap-\($0)" } ?? base
+    }
     var hasFlag: Bool { !["0","flag_not_set",""].contains(flag ?? "") }
     var replied: Bool {
         if let status2, ["1", "3"].contains(status2) { return true }
@@ -199,11 +206,12 @@ struct NativePreferences: Codable {
     var defaultBccByAccount: [String:String] = [:]
     var translationEngines: [String] = ["bing"]
     var translationTargetLang: String = "zh"
-    var mcpEnabled: Bool = true
+    var mcpPolicyVersion = 1
+    var mcpEnabled: Bool = false
     var mcpPort: Int = 53683
-    var mcpAllowDrafts: Bool = true
+    var mcpAllowDrafts: Bool = false
     var mcpAllowMutations: Bool = false
-    var mcpToken: String = ""
+    var mcpTokenVerifier: String = ""
 
     init() {}
     init(from decoder: Decoder) throws {
@@ -242,12 +250,13 @@ struct NativePreferences: Codable {
         defaultBccByAccount = (try? c.decodeIfPresent([String:String].self, forKey: .defaultBccByAccount)) ?? [:]
         translationEngines = (try? c.decodeIfPresent([String].self, forKey: .translationEngines)) ?? ["bing"]
         translationTargetLang = (try? c.decodeIfPresent(String.self, forKey: .translationTargetLang)) ?? "zh"
-        mcpEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .mcpEnabled)) ?? true
+        let adoptedMCPPolicy = (try? c.decode(Int.self, forKey: .mcpPolicyVersion)) == 1
+        mcpEnabled = adoptedMCPPolicy && ((try? c.decode(Bool.self, forKey: .mcpEnabled)) ?? false)
         let decodedPort = (try? c.decodeIfPresent(Int.self, forKey: .mcpPort)) ?? 53683
         mcpPort = (1024...65535).contains(decodedPort) ? decodedPort : 53683
-        mcpAllowDrafts = (try? c.decodeIfPresent(Bool.self, forKey: .mcpAllowDrafts)) ?? true
-        mcpAllowMutations = (try? c.decodeIfPresent(Bool.self, forKey: .mcpAllowMutations)) ?? false
-        mcpToken = (try? c.decodeIfPresent(String.self, forKey: .mcpToken)) ?? ""
+        mcpAllowDrafts = adoptedMCPPolicy && ((try? c.decode(Bool.self, forKey: .mcpAllowDrafts)) ?? false)
+        mcpAllowMutations = adoptedMCPPolicy && ((try? c.decode(Bool.self, forKey: .mcpAllowMutations)) ?? false)
+        mcpTokenVerifier = adoptedMCPPolicy ? ((try? c.decode(String.self, forKey: .mcpTokenVerifier)) ?? "") : ""
     }
 }
 
@@ -255,7 +264,12 @@ struct MailFolder: Codable,Hashable,Sendable,Identifiable {
     let id:String,name:String,path:String,type:String
     var unread:Int?=nil
     var total:Int?=nil
+    // nil = catalog from Zoho/older builds; empty = ordinary IMAP folder.
+    var imapSystemRole: String? = nil
+    var imapRoleVerified: Bool? = nil
+    var imapUIDValidity: UInt32? = nil
     var systemName:String? {
+        if let imapSystemRole { return imapSystemRole.isEmpty ? nil : imapSystemRole }
         let part=String(path.drop(while:{$0 == "/"}))
         return Self.names[part] != nil && !part.contains("/") ? part : nil
     }
@@ -335,29 +349,69 @@ final class PreferenceFile {
     let directory: URL
     var value: NativePreferences
     let imported: Bool
+    private(set) var readError = false
     init(directory: URL? = nil) {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Mail Lite")
         self.directory = directory ?? support.appendingPathComponent("Native")
         let file = self.directory.appendingPathComponent("preferences.json")
-        if let data = try? Data(contentsOf: file), let saved = try? JSONDecoder().decode(NativePreferences.self, from: data) {
-            value = saved; imported = false
-        } else if directory == nil, let data = try? Data(contentsOf: support.appendingPathComponent("preferences.json")),
-                  let saved = try? JSONDecoder().decode(NativePreferences.self, from: data) {
-            // Browser sessions cannot migrate from Electron. Do not present old
-            // account labels as accounts signed into this client.
-            value = saved; value.accounts = []; imported = false
-        } else { value = .init(); imported = false }
+        imported = false
+        value = .init()
+        do {
+            if let saved = try Self.read(file) {
+                value = saved
+            } else if directory == nil, let legacy = try Self.read(support.appendingPathComponent("preferences.json")) {
+                // Electron browser sessions cannot migrate into the native client.
+                value = legacy
+                value.accounts = []
+                value.mcpEnabled = false
+                value.mcpAllowDrafts = false
+                value.mcpAllowMutations = false
+            }
+        } catch {
+            readError = true
+        }
         var seen = Set<String>()
         value.accounts = value.accounts.filter {
             $0.id.range(of: "^[a-z0-9-]{1,64}$", options: .regularExpression) != nil && ($0.isIMAPSMTP || Region.find($0.region) != nil) && seen.insert($0.id).inserted
-        }.map { .init(id: $0.id, name: Trust.text($0.name, limit: 80), region: $0.region, kind: $0.kind, imapSmtp: $0.imapSmtp) }
+        }.map { .init(id: $0.id, name: Trust.text($0.name, limit: 80), region: $0.region, kind: $0.kind, imapSmtp: $0.imapSmtp,
+                      oauthMailboxEmail: $0.oauthMailboxEmail, oauthMailboxID: $0.oauthMailboxID) }
         value.width = min(2560, max(960, value.width.isFinite ? value.width : 1280))
         value.height = min(1600, max(640, value.height.isFinite ? value.height : 850))
     }
-    @discardableResult func save() -> Bool {
+    private static func read(_ target: URL) throws -> NativePreferences? {
         do {
+            return try JSONDecoder().decode(NativePreferences.self, from: Data(contentsOf: target))
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            if (try? FileManager.default.destinationOfSymbolicLink(atPath: target.path)) != nil { throw error }
+            return nil
+        }
+    }
+
+    /// Older releases wrote the actual bearer to preferences. Never recover
+    /// or reuse that secret. Rewrite a readable file using the new schema.
+    func discardLegacyMCPToken() -> Bool {
+        guard !readError else { return false }
+        let target = directory.appendingPathComponent("preferences.json")
+        do {
+            let contents = try Data(contentsOf: target)
+            guard let fields = try JSONSerialization.jsonObject(with: contents) as? [String: Any],
+                  fields.keys.contains("mcpToken") else { return true }
+            return save()
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    @discardableResult func save() -> Bool {
+        guard !readError else { return false }
+        do {
+            let target = directory.appendingPathComponent("preferences.json")
+            do { _ = try Self.read(target) }
+            catch { readError = true; return false }
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            let data = try JSONEncoder().encode(value), target = directory.appendingPathComponent("preferences.json")
+            let data = try JSONEncoder().encode(value)
             try data.write(to: target, options: .atomic)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
             return true

@@ -1,4 +1,4 @@
-# Mail Lite 0.4.74
+# Mail Lite
 
 原生 macOS Zoho Mail 客户端，基于 Swift、SwiftUI、AppKit 与系统 WebKit 构建（macOS 14+、Apple Silicon），不含 Electron、Node 或 Chromium。
 
@@ -19,9 +19,11 @@ npm run package    # 构建正式 .app 并执行校验 (bash native/build.sh)
 npm run package:dmg # 生成安装镜像 DMG (bash native/package-dmg.sh)
 ```
 
+`package.json` 是构建和 DMG 的版本来源。先构建 `.app`，再生成 DMG；打包脚本会拒绝缺失或版本不符的应用包。
+
 构建产物位于：
-- 应用包：`dist/0.4.74/Mail Lite.app`
-- 安装镜像：`dist/Mail-Lite-0.4.74-arm64.dmg`
+- 应用包：`dist/<version>/Mail Lite.app`
+- 安装镜像：`dist/Mail-Lite-<version>-arm64.dmg`
 
 测试源码与夹具数据已全部隔离在 `native/Tests/` 目录中，仅在执行 `npm test` 时通过独立测试二进制编译运行，不会打包进正式的 `Mail Lite.app`。
 

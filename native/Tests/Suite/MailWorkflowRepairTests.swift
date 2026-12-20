@@ -176,6 +176,12 @@ import AppKit
         require(lazy.source?.html.contains("src=\"https://images.example.test/logo.png\"") == true, "reply preserves recognized lazy image sources through sanitization")
     } catch { require(false, "lazy source fixture failed") }
     let mailDisplayInline = MailAttachment(id: "140150536282420040", name: "1.png", size: png.count, cid: "image009.png@01DD2F07.D0709AA0")
+    var downloadedDisplayIDs: [String] = []
+    state.inlineImageDataHook = { file, _ in
+        guard file.id == mailDisplayInline.id else { throw MailFailure.response }
+        downloadedDisplayIDs.append(file.id)
+        return png
+    }
     let mailDisplaySource = MailDetail(
         message: message(309),
         from: "sender@example.test",
@@ -189,7 +195,8 @@ import AppKit
     do {
         let preparedDisplay = try await MailComposeSource.prepare(MailDraft(accountID: a.id, from: "own@example.test", mode: "reply", source: mailDisplaySource), state: state)
         require(preparedDisplay.source?.html.contains("data:image/png;base64,") == true &&
-                preparedDisplay.source?.html.contains("/mail/ImageDisplay") == false,
+                preparedDisplay.source?.html.contains("/mail/ImageDisplay") == false &&
+                downloadedDisplayIDs == [mailDisplayInline.id],
                 "reply materializes /mail/ImageDisplay inline CID bytes into data URL")
     } catch { require(false, "mail ImageDisplay reply source preparation failed: \(error)") }
     let orphan = MailAttachment(id: "903", name: "orphan.png", size: png.count, cid: "")
@@ -369,23 +376,33 @@ import AppKit
     state.openReplyDraft(replySource, mode: .reply)
     require(state.inlineReplyModel != nil, "inline reply opens in ReaderPane when preference enabled and message active")
     require(state.composeControllers.isEmpty, "inline reply does not pop out an external window")
+    // Wait for the editor to finish flushing to disk before checking the
+    // window controller; the pop-out action is asynchronous.
+    func waitForUI(_ predicate: () -> Bool) async {
+        let deadline = ProcessInfo.processInfo.systemUptime + 5
+        while !predicate() && ProcessInfo.processInfo.systemUptime < deadline {
+            try? await Task.sleep(nanoseconds: 30_000_000)
+        }
+    }
     state.popOutInlineReply()
+    await waitForUI { state.composeControllers.count == 1 }
     require(state.inlineReplyModel == nil, "pop out clears inline reply model")
     require(state.composeControllers.count == 1, "pop out opens compose window controller")
     state.composeControllers.first?.close(save: false)
+    await waitForUI { state.composeControllers.isEmpty }
     require(state.composeControllers.isEmpty, "closing composer controller removes it")
     state.openReplyDraft(replySource, mode: .reply)
     require(state.inlineReplyModel != nil, "opening reply draft sets inline reply model")
     state.popOutInlineReply()
-    require(state.composeControllers.count == 1, "pop out opens compose window controller")
-    let composer = state.composeControllers.first!
-    require(composer.windowShouldClose(composer.window) == false, "initial close initiates save and returns false")
-    require(composer.windowShouldClose(composer.window) == true, "subsequent close returns true while closing")
-    let closeDeadline = Date().addingTimeInterval(2.0)
-    while !state.composeControllers.isEmpty && Date() < closeDeadline {
-        try? await Task.sleep(nanoseconds: 50_000_000)
+    await waitForUI { state.composeControllers.count == 1 }
+    if let composer = state.composeControllers.first {
+        require(composer.windowShouldClose(composer.window) == false, "initial close initiates save and returns false")
+        require(composer.windowShouldClose(composer.window) == true, "subsequent close returns true while closing")
+        await waitForUI { state.composeControllers.isEmpty }
+        require(state.composeControllers.isEmpty, "closing composer controller with save removes it and saves draft")
+    } else {
+        require(false, "pop out opens compose window controller")
     }
-    require(state.composeControllers.isEmpty, "closing composer controller with save removes it and saves draft")
 
     state.openReplyDraft(replySource, mode: .reply)
     require(state.inlineReplyModel != nil, "opening reply draft sets inline reply model")

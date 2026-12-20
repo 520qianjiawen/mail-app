@@ -9,11 +9,11 @@ import Foundation
         var bytes: [Data] = []
         var failure: SMTPSendFailure?
     }
-    func run(_ fault: Fault) async -> Scenario {
+    func run(_ fault: Fault, from: String = "sender@example.test") async -> Scenario {
         var s = Scenario()
         do {
             try await SMTPClient.submitTransaction(
-                from: "sender@example.test",
+                from: from,
                 recipients: ["first@example.test", "second@example.test"],
                 rawMessage: Data("abc\r\n.\r.foo\nend\r\n".utf8),
                 issue: { line, _ in
@@ -70,4 +70,13 @@ import Foundation
     require(rejected.failure?.acceptanceUncertain == false && rejected.failure?.code == 554, "SMTP explicit final permanent rejection is clearly unsent")
     let unexpected = await run(.unexpected)
     require(unexpected.failure?.acceptanceUncertain == true, "SMTP unexpected final reply is not proof of no delivery")
+    let sender = "sender@example.test"
+    let display = "Chen, Lee (office@example.test); Sales"
+    let header = MIMECodec.formatAddressHeader(address: sender, displayName: display)
+    require(header == "\"\(display)\" <\(sender)>", "MIME handles punctuation and email-like literals in display names")
+    let bare = await run(.none, from: sender)
+    require(bare.events.first == "MAIL FROM:<\(sender)>", "SMTP uses the selected bare sender independently of the MIME display name")
+    let formatted = await run(.none, from: header)
+    require(formatted.events.isEmpty && formatted.failure?.stage == .sender, "SMTP never substitutes an address from a formatted display name")
+    await runMailOutboundIntegrityTests(require)
 }

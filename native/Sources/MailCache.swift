@@ -86,9 +86,9 @@ final class MailCache {
         var s:OpaquePointer?;guard sqlite3_prepare_v2(database,"INSERT OR REPLACE INTO catalogs VALUES(?,?)",-1,&s,nil)==SQLITE_OK else{return};defer{sqlite3_finalize(s)}
         sqlite3_bind_text(s,1,context.accountID,-1,transient);_=data.withUnsafeBytes{sqlite3_bind_blob(s,2,$0.baseAddress,Int32(data.count),transient)};sqlite3_step(s)
     }
-    func removeAccount(_ account:String) {
+    @discardableResult func removeAccount(_ account:String) -> Bool {
         let prefix = account + ":%"
-        guard execute("BEGIN IMMEDIATE") else { return }
+        guard execute("BEGIN IMMEDIATE") else { return false }
         func deleteWhere(_ sql: String, _ value: String) -> Bool {
             var s: OpaquePointer?
             guard sqlite3_prepare_v2(database, sql, -1, &s, nil) == SQLITE_OK else { return false }
@@ -101,7 +101,9 @@ final class MailCache {
             && deleteWhere("DELETE FROM details WHERE key LIKE ?", prefix)
             && deleteWhere("DELETE FROM offline_pins WHERE key LIKE ?", prefix)
             && deleteWhere("DELETE FROM catalogs WHERE account=?", account)
-        if ok { _ = execute("COMMIT") } else { _ = execute("ROLLBACK") }
+        if ok && execute("COMMIT") { return true }
+        _ = execute("ROLLBACK")
+        return false
     }
     func clearDetails() { _ = execute("DELETE FROM details WHERE key NOT IN (SELECT key FROM offline_pins)") }
     @discardableResult func setPinned(_ key: String, _ pinned: Bool) -> Bool {

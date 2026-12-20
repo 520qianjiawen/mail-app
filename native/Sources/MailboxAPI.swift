@@ -86,9 +86,12 @@ import WebKit
               catch { recovery = "original-read-failed" }
         }
         var files: [String: Any] = [:]
-        if MailInlineImageReference.shouldLoadAttachmentInfo(message: message, metadata: metadata, html: html) || html.range(of: "<img", options: .caseInsensitive) != nil {
-            if let info = try? await ZohoOAuthManager.shared.objectRequest(path: prefix + "attachmentinfo", query: ["includeInline": "true"], credential: credential) {
-                files = info
+        if Self.expectsAttachments(message, metadata: metadata) || MailInlineImageReference.shouldLoadAttachmentInfo(message: message, metadata: metadata, html: html) || html.range(of: "<img", options: .caseInsensitive) != nil {
+            do {
+                files = try await ZohoOAuthManager.shared.objectRequest(path: prefix + "attachmentinfo", query: ["includeInline": "true"], credential: credential)
+                try Self.validateExpectedAttachments(files, message: message, metadata: metadata)
+            } catch {
+                if Self.expectsAttachments(message, metadata: metadata) { throw error }
             }
         }
         let headerObj = try await ZohoOAuthManager.shared.objectRequest(path: prefix + "header", query: ["raw": "false"], credential: credential)

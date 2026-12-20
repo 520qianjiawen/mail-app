@@ -23,12 +23,15 @@ enum ZohoOAuthAppConfig {
     /// Fill in the Server-based Application client credentials created at https://api-console.zoho.com
     /// (Client Type: Server-based Applications, Redirect URI: http://127.0.0.1:53682/oauth/callback, Multi-DC enabled).
     /// Can also be overridden via environment variables `MAIL_LITE_ZOHO_CLIENT_ID` / `MAIL_LITE_ZOHO_CLIENT_SECRET`
-    /// or UserDefaults keys `MailLite.ZohoOAuth.ClientID` / `MailLite.ZohoOAuth.ClientSecret`.
+    /// or the application settings (uses the encrypted credential vault for the secret).
     static let defaultClientID = ""
     static let defaultClientSecret = ""
 
     private static let defaultsClientIDKey = "MailLite.ZohoOAuth.ClientID"
     private static let defaultsClientSecretKey = "MailLite.ZohoOAuth.ClientSecret"
+    private static let appSecretService = "local.mail-lite.native.zoho-oauth-app"
+    private static let appSecretAccount = "client-secret"
+    private static let configLock = NSLock()
 
     static var clientID: String {
         if let env = ProcessInfo.processInfo.environment["MAIL_LITE_ZOHO_CLIENT_ID"]?.trimmingCharacters(in: .whitespacesAndNewlines), !env.isEmpty {
@@ -44,8 +47,18 @@ enum ZohoOAuthAppConfig {
         if let env = ProcessInfo.processInfo.environment["MAIL_LITE_ZOHO_CLIENT_SECRET"]?.trimmingCharacters(in: .whitespacesAndNewlines), !env.isEmpty {
             return env
         }
-        if let saved = UserDefaults.standard.string(forKey: defaultsClientSecretKey)?.trimmingCharacters(in: .whitespacesAndNewlines), !saved.isEmpty {
+        configLock.lock()
+        defer { configLock.unlock() }
+        if let data = LocalSecretStore.shared.load(service: appSecretService, account: appSecretAccount),
+           let saved = String(data: data, encoding: .utf8), !saved.isEmpty {
+            UserDefaults.standard.removeObject(forKey: defaultsClientSecretKey)
             return saved
+        }
+        if let legacy = UserDefaults.standard.string(forKey: defaultsClientSecretKey)?.trimmingCharacters(in: .whitespacesAndNewlines), !legacy.isEmpty {
+            if LocalSecretStore.shared.save(Data(legacy.utf8), service: appSecretService, account: appSecretAccount) {
+                UserDefaults.standard.removeObject(forKey: defaultsClientSecretKey)
+            }
+            return legacy
         }
         return defaultClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -54,19 +67,22 @@ enum ZohoOAuthAppConfig {
         !clientID.isEmpty && !clientSecret.isEmpty
     }
 
-    static func saveOverride(clientID: String, clientSecret: String) {
+    @discardableResult
+    static func saveOverride(clientID: String, clientSecret: String) -> Bool {
+        configLock.lock()
+        defer { configLock.unlock() }
         let cid = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
         let csec = clientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cid.isEmpty == csec.isEmpty else { return false }
         if cid.isEmpty {
+            guard LocalSecretStore.shared.delete(service: appSecretService, account: appSecretAccount) else { return false }
             UserDefaults.standard.removeObject(forKey: defaultsClientIDKey)
         } else {
+            guard LocalSecretStore.shared.save(Data(csec.utf8), service: appSecretService, account: appSecretAccount) else { return false }
             UserDefaults.standard.set(cid, forKey: defaultsClientIDKey)
         }
-        if csec.isEmpty {
-            UserDefaults.standard.removeObject(forKey: defaultsClientSecretKey)
-        } else {
-            UserDefaults.standard.set(csec, forKey: defaultsClientSecretKey)
-        }
+        UserDefaults.standard.removeObject(forKey: defaultsClientSecretKey)
+        return true
     }
 }
 
@@ -90,6 +106,12 @@ struct ZohoOAuthCredential: Codable, Equatable, Sendable {
         Region.all.first { $0.domain.caseInsensitiveCompare(region) == .orderedSame }?.id ?? "global"
     }
 
+    func isSameMailbox(as candidate: ZohoOAuthCredential) -> Bool {
+        accountID == candidate.accountID &&
+        region.caseInsensitiveCompare(candidate.region) == .orderedSame &&
+        email.caseInsensitiveCompare(candidate.email) == .orderedSame
+    }
+
     static func find(email: String?) -> ZohoOAuthCredential? {
         ZohoOAuthStore.shared.find(email: email)
     }
@@ -97,7 +119,7 @@ struct ZohoOAuthCredential: Codable, Equatable, Sendable {
 
 // MARK: - Keychain-backed OAuth Credential Store
 
-/// Stores one macOS Keychain record per Zoho OAuth account (JSON-encoded `ZohoOAuthCredential`)
+/// Stores one encrypted local vault record per Zoho OAuth account (JSON-encoded `ZohoOAuthCredential`)
 /// with a thread-safe in-memory cache so synchronous lookups (`ZohoOAuthCredential.find`) are fast.
 final class ZohoOAuthStore: @unchecked Sendable {
     static let shared = ZohoOAuthStore()
@@ -139,6 +161,17 @@ final class ZohoOAuthStore: @unchecked Sendable {
         let values = Array(cache.values).sorted { $0.email.lowercased() < $1.email.lowercased() }
         lock.unlock()
         return values
+    }
+
+    func checkedCredentials() throws -> [String: ZohoOAuthCredential] {
+        guard useKeychain else {
+            lock.lock()
+            defer { lock.unlock() }
+            return cache
+        }
+        return try LocalSecretStore.shared.loadAllChecked(service: service).mapValues {
+            try JSONDecoder().decode(ZohoOAuthCredential.self, from: $0)
+        }
     }
 
     @discardableResult
@@ -214,47 +247,27 @@ final class ZohoOAuthStore: @unchecked Sendable {
 }
 
 // MARK: - Token Manager
-/// Thread-safe actor that caches access tokens (in memory + 0600 local file),
+/// Thread-safe actor that caches short-lived access tokens only in memory,
 /// coalesces concurrent token refreshes per account, and paces token requests
 /// so Zoho's `/oauth/v2/token` endpoint never triggers burst rate-limiting.
 actor ZohoOAuthManager {
     static let shared = ZohoOAuthManager()
 
-    private struct PersistedToken: Codable {
-        let token: String
-        let expiry: Date
-    }
-
     private var cache: [String: (token: String, expiry: Date)] = [:]
-    private var inFlight: [String: Task<String, Error>] = [:]
+    private var inFlight: [String: (id: UUID, task: Task<String, Error>)] = [:]
     private var lastRefreshStartedAt: Date = .distantPast
-    private let cacheFileURL: URL
 
-    private init() {
-        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Mail Lite/Native", isDirectory: true)
-        cacheFileURL = support.appendingPathComponent("oauth-tokens.json")
-        if let data = try? Data(contentsOf: cacheFileURL),
-           let saved = try? JSONDecoder().decode([String: PersistedToken].self, from: data) {
-            let now = Date()
-            for (key, entry) in saved where entry.expiry > now.addingTimeInterval(60) && !entry.token.isEmpty {
-                cache[key.lowercased()] = (entry.token, entry.expiry)
-            }
-        }
-    }
+    private init() {}
 
-    private func persistCache() {
-        let now = Date()
-        var serializable: [String: PersistedToken] = [:]
-        for (key, entry) in cache where entry.expiry > now.addingTimeInterval(60) {
-            serializable[key] = PersistedToken(token: entry.token, expiry: entry.expiry)
-        }
-        let dir = cacheFileURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        if let data = try? JSONEncoder().encode(serializable) {
-            try? data.write(to: cacheFileURL, options: .atomic)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: cacheFileURL.path)
-        }
+    /// Old versions persisted short-lived access tokens. This release does not
+    /// need to read or copy them; refresh tokens remain in the credential vault.
+    static func removeLegacyTokenCache(directory: URL) -> Bool {
+        do {
+            try FileManager.default.removeItem(at: directory.appendingPathComponent("oauth-tokens.json"))
+            return true
+        } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+            return true
+        } catch { return false }
     }
 
     /// Seeds the cache with an access token obtained during interactive OAuth login.
@@ -262,8 +275,8 @@ actor ZohoOAuthManager {
         let key = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !key.isEmpty, !token.isEmpty else { return }
         let safeTTL = max(120, min(expiresIn - 120, 3500))
+        inFlight.removeValue(forKey: key)?.task.cancel()
         cache[key] = (token, Date().addingTimeInterval(safeTTL))
-        persistCache()
     }
 
     /// Returns a valid access token, coalescing concurrent callers for the same account.
@@ -273,16 +286,19 @@ actor ZohoOAuthManager {
             return cached.token
         }
         if let existing = inFlight[key] {
-            return try await existing.value
+            let token = try await existing.task.value
+            guard inFlight[key]?.id == existing.id || cache[key]?.token == token else { throw CancellationError() }
+            return token
         }
         let task = Task<String, Error> {
             try await self.performPacedRefresh(credential)
         }
-        inFlight[key] = task
-        defer { inFlight.removeValue(forKey: key) }
+        let id = UUID()
+        inFlight[key] = (id, task)
+        defer { if inFlight[key]?.id == id { inFlight.removeValue(forKey: key) } }
         let token = try await task.value
+        guard inFlight[key]?.id == id else { throw CancellationError() }
         cache[key] = (token, Date().addingTimeInterval(3400))
-        persistCache()
         return token
     }
 
@@ -290,9 +306,7 @@ actor ZohoOAuthManager {
     func invalidate(_ email: String) {
         let key = email.lowercased()
         cache.removeValue(forKey: key)
-        inFlight[key]?.cancel()
-        inFlight.removeValue(forKey: key)
-        persistCache()
+        inFlight.removeValue(forKey: key)?.task.cancel()
     }
 
     // MARK: Private
@@ -391,6 +405,10 @@ actor ZohoOAuthManager {
 
 // MARK: - Native HTTP requests
 extension ZohoOAuthManager {
+    static func ambiguousPostStatus(method: String, detailedErrors: Bool, status: Int) -> Bool {
+        detailedErrors && method == "POST" && (status == 408 || status >= 500)
+    }
+
     private func authorizedSend(url: URL, method: String = "GET", accept: String = "application/json",
                                 contentType: String? = nil, body: Data? = nil, timeout: TimeInterval = 20,
                                 detailedErrors: Bool = false,
@@ -409,6 +427,12 @@ extension ZohoOAuthManager {
             guard let http = resp as? HTTPURLResponse else { throw MailFailure.response }
             if (200..<300).contains(http.statusCode) {
                 return (data, http)
+            }
+            // A timeout or server error after a send POST is not proof of rejection.
+            // Provider message text must not turn it into a safe retry.
+            if Self.ambiguousPostStatus(method: method, detailedErrors: detailedErrors, status: http.statusCode) {
+                let parsed = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+                throw MailServerRejection(http: http.statusCode, body: parsed)
             }
             let failure = classifyHTTPError(statusCode: http.statusCode, data: data, email: credential.email)
             if failure == .auth, attempt == 0 {

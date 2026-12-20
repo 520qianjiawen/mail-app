@@ -7,6 +7,7 @@ import WebKit
     func require(_ condition:@autoclosure()->Bool,_ label:String) { checks+=1;if !condition() { print("FAIL: \(label)"); exit(1) } }
     runMailIMAPMutationTests { require($0, $1) }
     runMailLocalSecretStoreTests { require($0, $1) }
+    runMailAccessPolicyTests { require($0, $1) }
     runMailIMAPSourceFolderTests { require($0, $1) }
     runMailOriginalHTMLTests { require($0, $1) }
     runMailSourceIPTests { require($0, $1) }

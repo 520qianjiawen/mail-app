@@ -267,6 +267,7 @@ import WebKit
     }
 
     func clearData() async {
+        webView.stopLoading()
         await store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
     }
 

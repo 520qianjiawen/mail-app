@@ -13,6 +13,8 @@ import ImageIO
     @Published private(set) var requestCount: Int = 0
 
     private var listener: NWListener?
+    private let tempAttachments = MCPAttachmentStore()
+    private var attachmentCleanup: Timer?
     private let queue = DispatchQueue(label: "com.maillite.mcp.server", qos: .userInitiated)
 
     static let supportedProtocolVersions = ["2025-06-18", "2025-03-26", "2024-11-05"]
@@ -36,6 +38,11 @@ import ImageIO
         guard !state.fixture else { return }
         guard state.preferences.value.mcpEnabled else {
             stop()
+            return
+        }
+        guard !state.preferences.readError, MailMCPAccess.validVerifier(state.preferences.value.mcpTokenVerifier) else {
+            stop()
+            lastError = "请先生成或保存安全的 MCP 访问令牌。"
             return
         }
         let port = clampedPort(state.preferences.value.mcpPort)
@@ -77,6 +84,10 @@ import ImageIO
             listener = newListener
             activePort = port
             newListener.start(queue: queue)
+            tempAttachments.purgeExpired()
+            attachmentCleanup = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.tempAttachments.purgeExpired() }
+            }
         } catch {
             lastError = "端口 \(port) 启动失败：\(error.localizedDescription)"
             isRunning = false
@@ -84,6 +95,9 @@ import ImageIO
     }
 
     func stop() {
+        attachmentCleanup?.invalidate()
+        attachmentCleanup = nil
+        tempAttachments.purgeAll()
         listener?.cancel()
         listener = nil
         isRunning = false
@@ -213,9 +227,6 @@ import ImageIO
             "HTTP/1.1 \(status)",
             "Content-Type: \(contentType)",
             "Content-Length: \(body.count)",
-            "Access-Control-Allow-Origin: *",
-            "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS",
-            "Access-Control-Allow-Headers: Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version",
             "Connection: close"
         ]
         for (k, v) in extraHeaders {
@@ -229,8 +240,16 @@ import ImageIO
     }
 
     private func routeHTTPRequest(_ req: HTTPRequest, connection: NWConnection) async {
-        if req.method == "OPTIONS" {
-            sendHTTP(connection: connection, status: "204 No Content")
+        guard MailMCPAccess.permitsNativeClient(origin: req.headers["origin"], host: req.headers["host"], port: activePort) else {
+            sendHTTP(connection: connection, status: "403 Forbidden")
+            return
+        }
+        func isAdmitted() -> Bool {
+            listener != nil && !state.preferences.readError && state.preferences.value.mcpEnabled &&
+            MailMCPAccess.isAuthorized(verifier: state.preferences.value.mcpTokenVerifier, authorization: req.headers["authorization"])
+        }
+        guard isAdmitted() else {
+            sendHTTP(connection: connection, status: "401 Unauthorized", extraHeaders: ["WWW-Authenticate": "Bearer"])
             return
         }
         if req.method == "GET" && req.path == "/health" {
@@ -260,16 +279,6 @@ import ImageIO
             return
         }
 
-        let expectedToken = state.preferences.value.mcpToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !expectedToken.isEmpty {
-            let auth = req.headers["authorization"] ?? ""
-            let provided = auth.hasPrefix("Bearer ") ? String(auth.dropFirst(7)).trimmingCharacters(in: .whitespaces) : ""
-            guard provided == expectedToken else {
-                sendHTTP(connection: connection, status: "401 Unauthorized", body: Data("{\"error\":\"invalid bearer token\"}".utf8))
-                return
-            }
-        }
-
         requestCount += 1
         guard let parsed = try? JSONSerialization.jsonObject(with: req.body, options: []) else {
             let err = Self.rpcError(id: NSNull(), code: -32700, message: "Parse error")
@@ -280,6 +289,7 @@ import ImageIO
         let negotiatedVersion = Self.supportedProtocolVersions.first ?? "2025-06-18"
         if let single = parsed as? [String: Any] {
             if let response = await handleRPC(single) {
+                guard isAdmitted() else { connection.cancel(); return }
                 sendHTTP(connection: connection, status: "200 OK", extraHeaders: ["MCP-Protocol-Version": negotiatedVersion], body: Self.jsonBytes(response))
             } else {
                 sendHTTP(connection: connection, status: "202 Accepted")
@@ -287,10 +297,12 @@ import ImageIO
         } else if let batch = parsed as? [[String: Any]] {
             var responses: [[String: Any]] = []
             for item in batch {
+                guard isAdmitted() else { connection.cancel(); return }
                 if let resp = await handleRPC(item) {
                     responses.append(resp)
                 }
             }
+            guard isAdmitted() else { connection.cancel(); return }
             if responses.isEmpty {
                 sendHTTP(connection: connection, status: "202 Accepted")
             } else {
@@ -335,7 +347,7 @@ import ImageIO
                     "name": Self.serverName,
                     "version": Self.serverVersion
                 ],
-                "instructions": "Mail Lite local MCP server. Use list_accounts first to discover connected email accounts, then list_messages or search_messages, get_message / get_thread to read full email content, and get_attachment to inspect attachments or inline images (returns native MCP image blocks for images, extracted text for PDF/text files, and local temp file paths for Office/binary files). Sending emails directly is disabled; use create_draft to save a draft for user review."
+                "instructions": "Mail Lite local MCP server. Use list_accounts first to discover connected email accounts, then list_messages or search_messages, get_message / get_thread to read full email content, and get_attachment to inspect attachments or inline images (returns native MCP image blocks for images, extracted text for PDF/text files, and optional temporary paths when explicitly requested). Sending emails directly is disabled; use create_draft to save a draft for user review."
             ]
             return hasID ? Self.rpcResult(id: id, result: result) : nil
 
@@ -433,12 +445,12 @@ import ImageIO
             ),
             toolSchema(
                 name: "get_attachment",
-                description: "Download and read an email attachment or inline image. Images are returned as native MCP image content; PDFs and text files return extracted text (plus page 1 image for scanned PDFs); Office/binary files are saved to a local temp path for inspection.",
+                description: "Download and read an email attachment or inline image. Images are returned as native MCP image content; PDFs and text files return extracted text (plus page 1 image for scanned PDFs); Office/binary files are only copied to a local temp path on explicit request.",
                 properties: [
                     "message_key": ["type": "string", "description": "The message_key of the email containing the attachment."],
                     "attachment_id": ["type": "string", "description": "The attachment id (or cid) from attachments or inline_images returned by get_message/get_thread."],
                     "filename": ["type": "string", "description": "Optional filename to match if attachment_id is omitted."],
-                    "save_to_disk": ["type": "boolean", "description": "If true, also save the raw attachment file to a local temp directory and return saved_path (default false; always true for PDF and binary/Office files)."],
+                    "save_to_disk": ["type": "boolean", "description": "If true, save a private local copy (25 MiB maximum) for up to 15 minutes; default false for all file types."],
                     "max_text_chars": ["type": "integer", "description": "Max extracted text characters for PDF/text attachments (default 30000)."],
                     "max_image_dimension": ["type": "integer", "description": "Max pixel width/height when resizing images before returning (default 1600)."]
                 ],
@@ -939,7 +951,7 @@ import ImageIO
 
         // 1. Image attachment or inline image -> return native MCP image content block
         if mime.hasPrefix("image/") {
-            if saveToDisk, let saved = Self.saveTempAttachment(data: rawData, name: file.name, messageID: message.id, attachmentID: file.id) {
+            if saveToDisk, let saved = tempAttachments.save(data: rawData, name: file.name) {
                 meta["saved_path"] = saved
             }
             if let encoded = Self.prepareImageForMCP(data: rawData, maxDimension: maxImageDim) {
@@ -956,20 +968,17 @@ import ImageIO
                     "isError": false
                 ]
             }
-            if let saved = Self.saveTempAttachment(data: rawData, name: file.name, messageID: message.id, attachmentID: file.id) {
-                meta["saved_path"] = saved
-            }
             if mime == "image/svg+xml", let svgText = String(data: rawData, encoding: .utf8) {
                 meta["extracted_text"] = svgText.count > maxTextChars ? String(svgText.prefix(maxTextChars)) + "\n...[truncated]" : svgText
             } else {
-                meta["note"] = "Could not rasterize image for inline MCP preview; saved raw file to saved_path."
+                meta["note"] = "Could not rasterize the image for an MCP preview."
             }
             return toolSuccess(meta)
         }
 
         // 2. PDF attachment -> extract text via PDFKit + save temp copy + render page 1 if scanned
         if mime == "application/pdf" {
-            if let saved = Self.saveTempAttachment(data: rawData, name: file.name, messageID: message.id, attachmentID: file.id) {
+            if saveToDisk, let saved = tempAttachments.save(data: rawData, name: file.name) {
                 meta["saved_path"] = saved
             }
             if let pdf = PDFDocument(data: rawData) {
@@ -1008,14 +1017,14 @@ import ImageIO
                     ]
                 }
             } else {
-                meta["note"] = "Could not parse PDF document; raw file saved to saved_path."
+                meta["note"] = "Could not parse PDF document."
             }
             return toolSuccess(meta)
         }
 
         // 3. Plain text / structured text files
         if Self.isTextLikeMime(mime, filename: file.name) {
-            if saveToDisk, let saved = Self.saveTempAttachment(data: rawData, name: file.name, messageID: message.id, attachmentID: file.id) {
+            if saveToDisk, let saved = tempAttachments.save(data: rawData, name: file.name) {
                 meta["saved_path"] = saved
             }
             let decoded = String(data: rawData, encoding: .utf8) ?? String(data: rawData, encoding: .isoLatin1) ?? ""
@@ -1030,9 +1039,11 @@ import ImageIO
         }
 
         // 4. Office documents, archives, and other binary attachments -> save to temp disk
-        if let saved = Self.saveTempAttachment(data: rawData, name: file.name, messageID: message.id, attachmentID: file.id) {
+        if !saveToDisk {
+            meta["note"] = "Binary/Office files are not copied without an explicit save_to_disk request."
+        } else if let saved = tempAttachments.save(data: rawData, name: file.name) {
             meta["saved_path"] = saved
-            meta["note"] = "Binary/Office attachment saved locally to saved_path so your AI client can inspect or parse it directly."
+            meta["note"] = "Private temporary copy; expires after 15 minutes or when MCP stops."
         } else {
             meta["note"] = "Could not save binary attachment to temporary directory."
         }
@@ -1043,23 +1054,6 @@ import ImageIO
         guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]),
               let text = String(data: data, encoding: .utf8) else { return "{}" }
         return text
-    }
-
-    private static func saveTempAttachment(data: Data, name: String, messageID: String, attachmentID: String) -> String? {
-        let fm = FileManager.default
-        let dir = fm.temporaryDirectory.appendingPathComponent("mail-lite-mcp-attachments", isDirectory: true)
-        do {
-            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-            let safeBase = (name as NSString).lastPathComponent
-                .replacingOccurrences(of: "[^A-Za-z0-9._\\-\\u{4e00}-\\u{9fff} ]", with: "_", options: .regularExpression)
-            let finalName = safeBase.isEmpty ? "attachment.bin" : safeBase
-            let prefix = "\(messageID.prefix(12))_\(attachmentID.prefix(12))"
-            let url = dir.appendingPathComponent("\(prefix)_\(finalName)")
-            try data.write(to: url, options: .atomic)
-            return url.path
-        } catch {
-            return nil
-        }
     }
 
     private static func prepareImageForMCP(data: Data, maxDimension: Int) -> (data: Data, mimeType: String, width: Int, height: Int)? {
@@ -1255,16 +1249,12 @@ enum MailMCPStdioBridge {
     private static func run() {
         let prefs = PreferenceFile().value
         var port = prefs.mcpPort
-        var token = prefs.mcpToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let token = ProcessInfo.processInfo.environment["MAIL_LITE_MCP_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
         let args = CommandLine.arguments
         if let idx = args.firstIndex(of: "--port"), idx + 1 < args.count, let parsed = Int(args[idx + 1]), (1024...65535).contains(parsed) {
             port = parsed
         }
-        if let idx = args.firstIndex(of: "--token"), idx + 1 < args.count {
-            token = args[idx + 1].trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-
         guard let endpoint = URL(string: "http://\(MailMCPServer.loopbackHost):\(port)/mcp") else {
             return
         }

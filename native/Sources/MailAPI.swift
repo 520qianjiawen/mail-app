@@ -21,6 +21,7 @@ struct InboxPage {
     let messages: [MailMessage], remoteID: String, folderID: String, next: Int, more: Bool
     var email: String = ""
     var mailbox: MailboxSession? = nil
+    var imapUIDValidity: UInt32? = nil
 }
 @MainActor final class MailAPI {
     let session: URLSession
@@ -167,6 +168,20 @@ struct InboxPage {
         return request
     }
 
+    static func expectsAttachments(_ message: MailMessage, metadata: [String: Any]) -> Bool {
+        if message.attachment { return true }
+        return ["hasAttachment", "hasAttachments"].contains { key in
+            guard let value = metadata[key] else { return false }
+            return ["true", "1", "yes"].contains(String(describing: value).lowercased())
+        }
+    }
+
+    static func validateExpectedAttachments(_ files: [String: Any], message: MailMessage, metadata: [String: Any]) throws {
+        guard expectsAttachments(message, metadata: metadata) else { return }
+        guard let rows = files["attachments"] as? [[String: Any]], !rows.isEmpty,
+              rows.compactMap(MailAttachment.parse).count == rows.count else { throw MailFailure.response }
+    }
+
     func messageURL(_ message:MailMessage,suffix:String) throws -> URL {
         guard Trust.mail(message.origin),[message.remoteID,message.folderID,message.id].allSatisfy({Trust.numericID($0) != nil}) else { throw MailFailure.response }
         return message.origin.appendingPathComponent("api/accounts/\(message.remoteID)/folders/\(message.folderID)/messages/\(message.id)/\(suffix)")
@@ -197,13 +212,11 @@ struct InboxPage {
               catch { recovery = "original-read-failed" }
         }
         var files:[String:Any] = [:]
-        if MailInlineImageReference.shouldLoadAttachmentInfo(message: message, metadata: metadata, html: html) || html.range(of: "<img", options: .caseInsensitive) != nil {
+        if Self.expectsAttachments(message, metadata: metadata) || MailInlineImageReference.shouldLoadAttachmentInfo(message: message, metadata: metadata, html: html) || html.range(of: "<img", options: .caseInsensitive) != nil {
             if let info = try? await browserRequest(messageURL(message,suffix:"attachmentinfo").appending(queryItems:[URLQueryItem(name:"includeInline",value:"true")]),csrf:token,browser:browser) as? [String:Any] {
                 files = info
-                if message.attachment {
-                    guard let rows = info["attachments"] as? [[String:Any]], !rows.isEmpty, rows.compactMap(MailAttachment.parse).count == rows.count else { throw MailFailure.response }
-                }
-            } else if message.attachment {
+                try Self.validateExpectedAttachments(info, message: message, metadata: metadata)
+            } else if Self.expectsAttachments(message, metadata: metadata) {
                 throw MailFailure.response
             }
         }

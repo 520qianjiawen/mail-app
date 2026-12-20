@@ -12,6 +12,34 @@ cleanup_test_dir() {
 }
 trap cleanup_test_dir EXIT
 
+# Verify the same release contract used by both the build and DMG packager.
+python="${MAIL_LITE_PYTHON:-python3}"
+source "$native_root/release-version.sh"
+release_version="$(mail_release_version "$(dirname "$native_root")")"
+test_app="$native_test_dir/Mail Lite.app"
+"$python" - "$test_app" "$release_version" <<'PYRELEASE'
+import pathlib, plistlib, sys
+
+contents = pathlib.Path(sys.argv[1]) / "Contents"
+contents.mkdir(parents=True)
+with (contents / "Info.plist").open("wb") as plist:
+    plistlib.dump({
+        "CFBundleIdentifier": "local.mail-lite.native",
+        "CFBundleShortVersionString": sys.argv[2],
+        "CFBundleVersion": sys.argv[2],
+    }, plist)
+PYRELEASE
+mail_verify_bundle_version "$test_app" "$release_version"
+if mail_verify_bundle_version "$test_app" "999.0.0" 2>/dev/null; then
+  echo "FAIL: release helper accepted a stale bundle" >&2
+  exit 1
+fi
+if mail_verify_bundle_version "$native_test_dir/nonexistent.app" "$release_version" 2>/dev/null; then
+  echo "FAIL: release helper accepted a missing bundle" >&2
+  exit 1
+fi
+echo "PASS: release version accepts the current bundle and rejects stale/missing bundles."
+
 # 1. API harness tests
 xcrun swiftc -swift-version 5 -O -parse-as-library -target arm64-apple-macosx14.0 \
   -framework WebKit -framework CryptoKit -framework ImageIO -framework Security \
@@ -62,3 +90,11 @@ xcrun swiftc -swift-version 5 -O -D MAIL_LITE_TESTS -target arm64-apple-macosx14
   -o "$native_test_dir/self-tests"
 "$native_test_dir/self-tests" --self-test
 "$native_test_dir/self-tests" --smtp-test
+
+# These modes exercise AppKit/WebKit fixture workflows and may require a
+# graphical macOS session. They reuse the same binary, without real mailboxes.
+if [[ "${MAIL_LITE_EXTENDED_TESTS:-0}" == "1" ]]; then
+  "$native_test_dir/self-tests" --send-repair-test
+  "$native_test_dir/self-tests" --sync-test
+  "$native_test_dir/self-tests" --workflow-repair-test
+fi

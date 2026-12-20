@@ -33,9 +33,13 @@ final class LocalSecretStore: @unchecked Sendable {
     }
 
     func loadAll(service: String) -> [String: Data] {
+        (try? loadAllChecked(service: service)) ?? [:]
+    }
+
+    func loadAllChecked(service: String) throws -> [String: Data] {
         lock.lock()
         defer { lock.unlock() }
-        return (try? readVaultLocked())?.records[service] ?? [:]
+        return try readVaultLocked().records[service] ?? [:]
     }
 
     @discardableResult

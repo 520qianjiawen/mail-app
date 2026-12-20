@@ -1,8 +1,10 @@
 #!/bin/bash
 set -euo pipefail
-native_root="$(cd "$(dirname "$0")" && pwd)"
+native_root="$(cd "$(dirname "$0")" && pwd -P)"
 project_root="$(dirname "$native_root")"
-native_version="0.4.97"
+python="${MAIL_LITE_PYTHON:-python3}"
+source "$native_root/release-version.sh"
+native_version="$(mail_release_version "$project_root")"
 native_output="$project_root/dist/$native_version"
 native_app="$native_output/Mail Lite.app"
 mkdir -p "$native_app/Contents/MacOS" "$native_app/Contents/Resources"
@@ -24,7 +26,7 @@ else
     [[ -f "$prev_res/Mail_macOS.icns" ]] && cp "$prev_res/Mail_macOS.icns" "$native_app/Contents/Resources/Mail_macOS.icns"
   fi
 fi
-python3 - "$native_app" "$native_version" <<'PY'
+"$python" - "$native_app" "$native_version" <<'PY'
 import sys, plistlib
 from pathlib import Path
 app, version = Path(sys.argv[1]), sys.argv[2]
@@ -52,6 +54,7 @@ if [[ -z "$sign_identity" ]]; then
     sign_identity="-"
   fi
 fi
+mail_verify_bundle_version "$native_app" "$native_version"
 codesign --force --sign "$sign_identity" "$native_app"
 if [[ "${MAIL_LITE_SKIP_CHECKS:-0}" != "1" ]]; then
   codesign --verify --deep --strict "$native_app"
