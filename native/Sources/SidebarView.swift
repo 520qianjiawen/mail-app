@@ -17,11 +17,10 @@ struct SidebarView: View {
                     if !state.outbox.isEmpty {
                         SectionLabel(text: "发送队列")
                         SidebarRow(icon: "paperplane", title: "发件箱", count: state.outbox.filter { $0.state != "sent" }.count,
-                                   selected: state.scope.kind == .outbox, tint: Palette.amber) {
-                            state.showOutbox()
+                                   selected: state.scope.kind == .outbox && state.scope.accountID == nil, tint: Palette.amber) {
+                            state.showOutbox(accountID: nil)
                         }
                     }
-                    labelSections
                     Spacer(minLength: 12)
                 }
                 .padding(.bottom, 8)
@@ -129,6 +128,18 @@ struct SidebarView: View {
                     }
                     .buttonStyle(.plain)
                     .help(error)
+                } else if state.sendAuthRequiredAccounts.contains(account.id) {
+                    Button {
+                        state.relogin(account)
+                    } label: {
+                        Text("发信验证")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(Palette.amber)
+                            .padding(.horizontal, 6).padding(.vertical, 1.5)
+                            .background(Capsule().fill(Palette.amber.opacity(0.16)))
+                    }
+                    .buttonStyle(.plain)
+                    .help("网页发信登录态已过期，点击重新登录以恢复发信")
                 } else {
                     Circle()
                         .fill(Palette.mint)
@@ -142,7 +153,7 @@ struct SidebarView: View {
             .onTapGesture { openInbox(account) }
             .contextMenu {
                 Button("打开收件箱") { openInbox(account) }
-                Button("重新登录…") { state.relogin(account) }
+                Button(state.isZohoOAuth(account) ? "重新授权…" : "重新登录…") { state.relogin(account) }
                 Button("重命名…") { rename(account) }
                 Divider()
                 Button("新建文件夹…") { newFolder(account) }
@@ -155,15 +166,29 @@ struct SidebarView: View {
 
             if expanded {
                 ForEach(orderedFolders(account)) { folder in
+                    let isLocalOutbox = folder.systemName == "Outbox"
+                    let rowSelected = isLocalOutbox
+                        ? (state.scope.kind == .outbox && state.scope.accountID == account.id)
+                        : (state.scope.kind == .folder && state.scope.folderID == folder.id)
                     SidebarRow(icon: icon(for: folder), title: folder.title,
                                count: folderCount(account, folder),
-                               selected: state.scope.kind == .folder && state.scope.folderID == folder.id,
+                               selected: rowSelected,
                                tint: tint(for: folder),
                                indent: 24) {
-                        state.select(Scope(kind: .folder, accountID: account.id, folderID: folder.id))
+                        if isLocalOutbox {
+                            state.showOutbox(accountID: account.id)
+                        } else {
+                            state.select(Scope(kind: .folder, accountID: account.id, folderID: folder.id))
+                        }
                     }
                     .contextMenu {
-                        Button("打开") { state.select(Scope(kind: .folder, accountID: account.id, folderID: folder.id)) }
+                        Button("打开") {
+                            if isLocalOutbox {
+                                state.showOutbox(accountID: account.id)
+                            } else {
+                                state.select(Scope(kind: .folder, accountID: account.id, folderID: folder.id))
+                            }
+                        }
                         if folder.systemName == nil {
                             Button("重命名…") { renameFolder(account, folder) }
                             Button("删除文件夹…", role: .destructive) { confirmDeleteFolder(account, folder) }
@@ -174,41 +199,24 @@ struct SidebarView: View {
                         }
                     }
                 }
-            }
-        }
-    }
-
-    @ViewBuilder private var labelSections: some View {
-        if state.accounts.contains(where: { !(state.labelsByAccount[$0.id] ?? []).isEmpty }) {
-            SectionLabel(text: "标签")
-        }
-        ForEach(state.accounts) { account in
-            let labels = state.labelsByAccount[account.id] ?? []
-            if !labels.isEmpty {
-                Text(account.name.split(separator: "@").first.map(String.init) ?? account.name)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(Palette.tertiaryText.opacity(0.85))
-                    .padding(.horizontal, 28).padding(.top, 6).padding(.bottom, 2)
-                ForEach(labels) { label in
-                    Button {
-                        state.select(Scope(kind: .label, accountID: account.id, label: label))
-                    } label: {
-                        HStack(spacing: 8) {
-                            Circle().fill(Palette.label(label.color)).frame(width: 7, height: 7)
-                            Text(label.name).font(.system(size: 12)).lineLimit(1)
-                            Spacer()
+                let labels = state.labelsByAccount[account.id] ?? []
+                if !labels.isEmpty {
+                    Text("标签")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Palette.tertiaryText)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.leading, 40)
+                        .padding(.top, 6)
+                        .padding(.bottom, 2)
+                    ForEach(labels) { label in
+                        let selected = state.scope.kind == .label && state.scope.accountID == account.id && state.scope.label?.id == label.id
+                        SidebarLabelRow(label: label, selected: selected, indent: 24) {
+                            state.select(Scope(kind: .label, accountID: account.id, label: label))
                         }
-                        .padding(.horizontal, 12).padding(.vertical, 4)
-                        .padding(.leading, 18)
-                        .background(RoundedRectangle(cornerRadius: 7)
-                            .fill(state.scope.kind == .label && state.scope.label?.id == label.id ? Palette.accent.opacity(0.14) : .clear))
-                        .padding(.horizontal, 6)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .contextMenu {
-                        Button("查看标签邮件") { state.select(Scope(kind: .label, accountID: account.id, label: label)) }
-                        Button("删除标签…", role: .destructive) { state.deleteLabel(accountID: account.id, label: label) }
+                        .contextMenu {
+                            Button("查看标签邮件") { state.select(Scope(kind: .label, accountID: account.id, label: label)) }
+                            Button("删除标签…", role: .destructive) { state.deleteLabel(accountID: account.id, label: label) }
+                        }
                     }
                 }
             }
@@ -226,7 +234,19 @@ struct SidebarView: View {
                     .font(.system(size: 10.5))
                     .foregroundStyle(Palette.secondaryText)
                 Spacer()
-                IconAction(symbol: "plus", help: "添加账号") { addAccount() }
+                Menu {
+                    Button("Zoho（OAuth 登录）") { state.addZohoOAuthAccount() }
+                    Button("Zoho（网页登录）…") { addAccount() }
+                    Button("通用邮箱（IMAP / SMTP）…") { state.showSettings() }
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Palette.secondaryText)
+                        .frame(width: 24, height: 24)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .help("添加账号")
                 IconAction(symbol: "gearshape", help: "设置 (⌘,)") { state.showSettings() }
             }
             .padding(.horizontal, 12).padding(.vertical, 8)
@@ -244,9 +264,15 @@ struct SidebarView: View {
     private func orderedFolders(_ account: MailAccount) -> [MailFolder] {
         let order = ["Inbox", "Drafts", "Sent", "Snoozed", "Outbox", "Spam", "Trash", "Templates"]
         let all = state.folders(account.id).filter { folder in
-            if ["Notification", "Newsletter", "Templates"].contains(folder.systemName ?? "") ||
-               ["Notification", "Newsletter", "Templates"].contains(folder.name) {
-                return state.messageStore.values.contains { $0.accountID == account.id && $0.folderID == folder.id }
+            let hasLocal = { state.messageStore.values.contains { $0.accountID == account.id && $0.folderID == folder.id } }
+            if folder.systemName == "Templates" || folder.name == "Templates" {
+                return hasLocal()
+            }
+            if ["Notification", "Newsletter"].contains(folder.name) {
+                // Hide only when the server confirms the folder is empty; unknown counts stay visible
+                // so the folder can be opened and loaded (otherwise it could never appear).
+                if folder.total == 0 && (folder.unread ?? 0) == 0 { return hasLocal() }
+                return true
             }
             return true
         }
@@ -294,9 +320,10 @@ struct SidebarView: View {
     }
 
     private func folderCount(_ account: MailAccount, _ folder: MailFolder) -> Int {
-        if folder.systemName == "Inbox" { return state.folderUnread(account.id, folder) }
         if folder.systemName == "Drafts" { return state.draftStore.all(accounts: [account.id]).count }
-        return state.unreadCount(accountID: account.id, folderID: folder.id)
+        if folder.systemName == "Outbox" { return state.outboxItems(accountID: account.id).count }
+        if ["Sent", "Trash", "Templates"].contains(folder.systemName) { return 0 }
+        return state.folderUnread(account.id, folder)
     }
 
     private func addAccount() {
@@ -421,5 +448,49 @@ struct SidebarRow: View {
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
         .accessibilityLabel(title)
+    }
+}
+
+struct SidebarLabelRow: View {
+    let label: MailLabel
+    var selected: Bool = false
+    var indent: CGFloat = 24
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(Palette.label(label.color))
+                    .frame(width: 7, height: 7)
+                    .frame(width: 18)
+                Text(label.name)
+                    .font(.system(size: 12, weight: selected ? .semibold : .regular))
+                    .foregroundStyle(selected ? Palette.accent : Color.primary.opacity(0.9))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 10).padding(.vertical, 5)
+            .padding(.leading, indent)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(selected ? Palette.accent.opacity(0.12) : hovering ? Color.primary.opacity(0.04) : .clear)
+            )
+            .overlay(alignment: .leading) {
+                if selected {
+                    RoundedRectangle(cornerRadius: 1.5)
+                        .fill(Palette.accent)
+                        .frame(width: 3, height: 16)
+                        .padding(.leading, max(2, indent - 6))
+                }
+            }
+            .padding(.horizontal, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .accessibilityLabel(label.name)
     }
 }

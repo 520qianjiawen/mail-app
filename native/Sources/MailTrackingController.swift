@@ -4,34 +4,24 @@ import Security
 
 enum MailTrackingKeychain {
     static let service = "local.mail-lite.native.mail-tracking"
-    static var query: [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: "service"]
-    }
     static func load() throws -> MailTrackingConnection? {
-        var q = query; q[kSecReturnData as String] = true; q[kSecMatchLimit as String] = kSecMatchLimitOne
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(q as CFDictionary, &item)
-        if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = item as? Data,
-              let connection = try? JSONDecoder().decode(MailTrackingConnection.self, from: data), connection.valid else {
+        guard let data = LocalSecretStore.shared.load(service: service, account: "service") else { return nil }
+        guard let connection = try? JSONDecoder().decode(MailTrackingConnection.self, from: data), connection.valid else {
             throw MailTrackingFailure.authentication
         }
         return connection
     }
     static func save(_ connection: MailTrackingConnection) throws {
         guard connection.valid else { throw MailTrackingFailure.authentication }
-        let attributes = [kSecValueData as String: try JSONEncoder().encode(connection)]
-        let update = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
-        if update == errSecSuccess { return }
-        guard update == errSecItemNotFound else { throw MailTrackingFailure.storage }
-        var q = query
-        q[kSecValueData as String] = attributes[kSecValueData as String]
-        q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        guard SecItemAdd(q as CFDictionary, nil) == errSecSuccess else { throw MailTrackingFailure.storage }
+        let data = try JSONEncoder().encode(connection)
+        guard LocalSecretStore.shared.save(data, service: service, account: "service") else {
+            throw MailTrackingFailure.storage
+        }
     }
     static func remove() throws {
-        let status = SecItemDelete(query as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else { throw MailTrackingFailure.storage }
+        guard LocalSecretStore.shared.delete(service: service, account: "service") else {
+            throw MailTrackingFailure.storage
+        }
     }
 }
 

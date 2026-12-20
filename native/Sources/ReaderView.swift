@@ -14,15 +14,16 @@ struct ReaderPane: View {
     @State private var bodyHeight: CGFloat = 60
     @State private var bodyWebView: WKWebView?
     @State private var paperBody = false
-    @State private var showAllThreads = false
     @State private var dismissExternalBanner = false
     @State private var expandedThreadKeys: Set<String> = []
     @State private var imageDiagnosticReport: String?
     @State private var imageDiagnosticBusy = false
     @State private var expandQuotedHistory = false
+    @State private var pendingScrubTrash: ScrubConfirmation?
 
     @State private var memoKey: String = ""
     @State private var memoProjection: MailHistoryProjection.Result = .init(html: "", folded: false)
+    @State private var memoDisplayHTML: String = ""
     @State private var memoRenderedHTML: String = ""
     @State private var memoSessionSources: [String] = []
     @State private var memoHasRemote: Bool = false
@@ -36,8 +37,14 @@ struct ReaderPane: View {
     @State private var translationError: String?
     @State private var translationTask: Task<Void, Never>?
 
+    private struct ScrubConfirmation: Identifiable {
+        let id = UUID()
+        let sender: String
+        let messages: [MailMessage]
+    }
+
     private func bodyRenderKey(_ detail: MailDetail) -> String {
-        "\(detail.message.key):\(expandQuotedHistory):\(showRemoteImages):\(state.preferences.value.loadRemoteImages):\(isDark):\(paperBody):\(showTranslation):\(translatedEmail?.bilingualHTML.count ?? 0)"
+        "\(detail.message.key):\(detail.html.utf8.count):\(detail.inline.count):\(expandQuotedHistory):\(showRemoteImages):\(state.preferences.value.loadRemoteImages):\(isDark):\(paperBody):\(plainText):\(showTranslation):\(translatedEmail?.bilingualHTML.count ?? 0)"
     }
 
     private var message: MailMessage? {
@@ -99,14 +106,31 @@ struct ReaderPane: View {
             }
             Button("关闭", role: .cancel) { imageDiagnosticReport = nil }
         } message: { Text(imageDiagnosticReport ?? "") }
+        .alert(
+            "确认批量移入废件箱？",
+            isPresented: Binding(get: { pendingScrubTrash != nil }, set: { if !$0 { pendingScrubTrash = nil } }),
+            presenting: pendingScrubTrash
+        ) { confirmation in
+            Button("移入废件箱 (\(confirmation.messages.count) 封)", role: .destructive) {
+                state.perform(.trash, on: confirmation.messages)
+                pendingScrubTrash = nil
+            }
+            Button("取消", role: .cancel) {
+                pendingScrubTrash = nil
+            }
+        } message: { confirmation in
+            Text("将把当前文件夹中来自「\(confirmation.sender)」的 \(confirmation.messages.count) 封邮件移入废件箱。")
+        }
         .onChange(of: state.activeKey) { _, _ in
             expandQuotedHistory = false
+            plainText = false
             bodyHeight = 60
             bodyWebView = nil
             showRemoteImages = false
             showRecipients = false
             expandedThreadKeys = []
             dismissExternalBanner = false
+            pendingScrubTrash = nil
             translationTask?.cancel()
             translationTask = nil
             translatedEmail = nil
@@ -142,27 +166,35 @@ struct ReaderPane: View {
             let images = showRemoteImages || state.preferences.value.loadRemoteImages
             let dark = isDark && !paperBody
             let paper = isDark && paperBody
+            let needPlain = plainText
             let activeTranslation = showTranslation ? translatedEmail : nil
-            let worker = Task.detached(priority: .userInitiated) { () -> (MailHistoryProjection.Result, String, [String], Bool, String) in
+            let worker = Task.detached(priority: .userInitiated) { () -> (MailHistoryProjection.Result, String, String, [String], Bool, String) in
                 let baseHTML = activeTranslation?.bilingualHTML ?? detail.html
                 let projection = MailHistoryProjection.summary(baseHTML)
                 let displayed = shouldExpand || activeTranslation != nil ? baseHTML : projection.html
                 let rendered = MailHTML.document(displayed, inline: detail.inline,
                                                  images: images, dark: dark, paper: paper)
                 let sources = MailImageDiagnostics.providerSessionSources(detail)
-                let remote = detail.html.range(of: "(?:src|background)\\s*=\\s*['\"]?https?://",
-                                               options: [.regularExpression, .caseInsensitive]) != nil
-                let plain = activeTranslation?.translatedPlainText ?? MailHTML.plainText(displayed)
-                return (projection, rendered, sources, remote, plain)
+                let remote = MailHTML.containsRemoteImages(displayed, inline: detail.inline)
+                let plain: String
+                if let translatedPlain = activeTranslation?.translatedPlainText {
+                    plain = translatedPlain
+                } else if needPlain {
+                    plain = MailHTML.plainText(displayed)
+                } else {
+                    plain = ""
+                }
+                return (projection, displayed, rendered, sources, remote, plain)
             }
             let result = await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
             guard !Task.isCancelled else { return }
             memoKey = key
             memoProjection = result.0
-            memoRenderedHTML = result.1
-            memoSessionSources = result.2
-            memoHasRemote = result.3
-            memoPlainText = result.4
+            memoDisplayHTML = result.1
+            memoRenderedHTML = result.2
+            memoSessionSources = result.3
+            memoHasRemote = result.4
+            memoPlainText = result.5
         }
     }
 
@@ -223,7 +255,7 @@ struct ReaderPane: View {
                                 } else {
                                     MailBodyView(html: memoRenderedHTML,
                                                  inline: detail.inline, message: message, state: state,
-                                                 detailHTML: detail.html,
+                                                 detailHTML: memoDisplayHTML.isEmpty ? detail.html : memoDisplayHTML,
                                                  allowRemote: showRemoteImages || state.preferences.value.loadRemoteImages,
                                                  dark: isDark && !paperBody,
                                                  paper: isDark && paperBody,
@@ -235,19 +267,19 @@ struct ReaderPane: View {
                             .accessibilityElement(children: .contain)
                             .accessibilityIdentifier("reader.messageBody")
                         } else {
-                                ProgressView("正在整理邮件正文…")
-                                    .font(.system(size: 11))
-                                    .frame(maxWidth: .infinity, minHeight: 80)
+                            ProgressView("正在整理邮件正文…")
+                                .font(.system(size: 11))
+                                .frame(maxWidth: .infinity, minHeight: 80)
                         }
                         if ready && memoProjection.folded {
-                                Button {
-                                    expandQuotedHistory.toggle()
-                                } label: {
-                                    Label(expandQuotedHistory ? "收起引用原文" : "展开引用原文", systemImage: expandQuotedHistory ? "chevron.up" : "ellipsis.bubble")
-                                }
-                                .buttonStyle(.plain).font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(Palette.accent).padding(.vertical, 5)
-                                .accessibilityIdentifier("reader.quotedHistory")
+                            Button {
+                                expandQuotedHistory.toggle()
+                            } label: {
+                                Label(expandQuotedHistory ? "收起引用原文" : "展开引用原文", systemImage: expandQuotedHistory ? "chevron.up" : "ellipsis.bubble")
+                            }
+                            .buttonStyle(.plain).font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Palette.accent).padding(.vertical, 5)
+                            .accessibilityIdentifier("reader.quotedHistory")
                         }
                     } else {
                         bodySkeleton
@@ -443,12 +475,13 @@ struct ReaderPane: View {
             if state.threadRows.count > 1 {
                 Button("将会话标为已读") { state.perform(.read, on: state.threadRows) }
             }
-            Button("打印…") { printMessage() }
+            Button("打印…") { printMessage(message, detail: detail) }
+                .disabled(detail == nil)
             if state.isDraft(message) { Button("继续编辑草稿") { if let detail { state.editServerDraft(detail) } } }
             if detail != nil { Button("另存为新邮件") { if let detail { state.saveAsNew(detail) } } }
             Button("移至垃圾邮件") { state.perform(.spam, on: [message]) }
             Divider()
-            if let email = detail?.replyAddress ?? MailAddresses.extract(message.sender).first {
+            if let email = detail.flatMap({ MailAddresses.extract($0.replyAddress).first }) ?? MailAddresses.extract(message.sender).first {
                 Button("阻止发件人") { state.blockSender(email, accountID: message.accountID) }
                 Button("取消阻止") { state.unblockSender(email, accountID: message.accountID) }
                 Button("报告网络钓鱼") { state.reportPhishing(message) }
@@ -629,7 +662,11 @@ struct ReaderPane: View {
             Image(systemName: "photo.badge.exclamationmark").font(.system(size: 12)).foregroundStyle(Palette.amber)
             Text("已阻止外部图片，保护隐私。").font(.system(size: 11)).foregroundStyle(Palette.secondaryText)
             Spacer()
-            Button("加载图片") { showRemoteImages = true }.buttonStyle(.plain).font(.system(size: 11, weight: .semibold)).foregroundStyle(Palette.accent).fixedSize()
+            Button("加载图片") { showRemoteImages = true }
+                .buttonStyle(.plain)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Palette.accent)
+                .fixedSize()
         }
         .padding(.horizontal, 10).padding(.vertical, 7)
         .background(RoundedRectangle(cornerRadius: 8).fill(Palette.amber.opacity(0.08)))
@@ -654,7 +691,11 @@ struct ReaderPane: View {
     }
 
     private func threadSection(_ message: MailMessage) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let otherKeys = state.threadRows.map(\.key).filter { $0 != message.key }
+        let allOthersExpanded = !otherKeys.isEmpty && otherKeys.allSatisfy { expandedThreadKeys.contains($0) }
+        let shouldCollapseAll = allOthersExpanded || (otherKeys.isEmpty && !expandedThreadKeys.isEmpty)
+
+        return VStack(alignment: .leading, spacing: 10) {
             DividerLine()
             HStack(alignment: .center) {
                 HStack(spacing: 6) {
@@ -666,14 +707,12 @@ struct ReaderPane: View {
                     Chip(text: "\(state.threadRows.count) 封", tint: Palette.accent)
                 }
                 Spacer()
-                Button(expandedThreadKeys.count >= max(1, state.threadRows.count - 1) ? "全部收起" : "展开往来正文 (\(state.threadRows.count) 封)") {
+                Button(shouldCollapseAll ? "全部收起" : "展开往来正文 (\(otherKeys.count) 封)") {
                     withAnimation(.easeInOut(duration: 0.2)) {
-                        if expandedThreadKeys.count >= max(1, state.threadRows.count - 1) {
+                        if shouldCollapseAll {
                             expandedThreadKeys.removeAll()
                         } else {
-                            for m in state.threadRows {
-                                expandedThreadKeys.insert(m.key)
-                            }
+                            expandedThreadKeys = Set(otherKeys)
                         }
                     }
                 }
@@ -689,17 +728,20 @@ struct ReaderPane: View {
                         member: member,
                         isCurrent: member.key == message.key,
                         state: state,
-                        isExpanded: member.key == message.key ? false : expandedThreadKeys.contains(member.key),
+                        isExpanded: expandedThreadKeys.contains(member.key),
                         onToggleExpand: {
+                            let willExpand = !expandedThreadKeys.contains(member.key)
                             withAnimation(.easeInOut(duration: 0.2)) {
-                                if member.key == message.key {
-                                    // if current, clicking collapses/expands
+                                if willExpand {
+                                    expandedThreadKeys.insert(member.key)
                                 } else {
-                                    if expandedThreadKeys.contains(member.key) {
-                                        expandedThreadKeys.remove(member.key)
-                                    } else {
-                                        expandedThreadKeys.insert(member.key)
-                                    }
+                                    expandedThreadKeys.remove(member.key)
+                                }
+                            }
+                            if willExpand, state.preferences.value.markReadOnOpen {
+                                let canonical = state.messageStore[member.key] ?? member
+                                if canonical.unread {
+                                    state.perform(.read, on: [canonical], quiet: true)
                                 }
                             }
                         },
@@ -725,7 +767,11 @@ struct ReaderPane: View {
     }
 
     private func recipientCard(_ detail: MailDetail, message: MailMessage) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let fromAddress = MailAddresses.extract(detail.from).first?.lowercased()
+        let replyAddress = MailAddresses.extract(detail.replyTo).first?.lowercased()
+        let hasDistinctReplyTo = replyAddress != nil && fromAddress != nil && replyAddress != fromAddress
+
+        return VStack(alignment: .leading, spacing: 8) {
             let toAddresses = MailAddresses.extract(detail.to)
             if !toAddresses.isEmpty {
                 HStack(alignment: .top, spacing: 8) {
@@ -779,7 +825,7 @@ struct ReaderPane: View {
                     }
                 }
             }
-            if !detail.replyTo.isEmpty && detail.replyTo.lowercased() != detail.from.lowercased() {
+            if !detail.replyTo.isEmpty && hasDistinctReplyTo {
                 HStack(alignment: .top, spacing: 8) {
                     Text("回复至")
                         .font(.system(size: 11, weight: .semibold))
@@ -792,11 +838,22 @@ struct ReaderPane: View {
                 }
             }
             DividerLine().padding(.vertical, 2)
+            if let replyAddr = replyAddress, hasDistinctReplyTo {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.shield.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(Palette.amber)
+                    Text("注意：回复地址 (\(replyAddr)) 与发件人地址不一致，请谨慎核实身份。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(Palette.amber)
+                }
+                .padding(.leading, 52)
+            }
             HStack(spacing: 6) {
-                Image(systemName: "lock.shield.fill")
+                Image(systemName: "checkmark.shield")
                     .font(.system(size: 10))
-                    .foregroundStyle(Palette.mint)
-                Text("安全传输 (TLS/SSL) · 域名验证通过")
+                    .foregroundStyle(Palette.tertiaryText)
+                Text("隔离沙箱视图渲染 · 已禁用脚本与账户 Cookie")
                     .font(.system(size: 10))
                     .foregroundStyle(Palette.tertiaryText)
             }
@@ -811,7 +868,7 @@ struct ReaderPane: View {
         guard let account = state.accounts.first(where: { $0.id == accountID }) else { return false }
         let ownEmail = state.email(for: account.id)
         guard let ownDomain = ownEmail.split(separator: "@").last?.lowercased(),
-              let senderDomain = MailAddresses.extract(sender).first?.split(separator: "@").last?.lowercased() else {
+               let senderDomain = MailAddresses.extract(sender).first?.split(separator: "@").last?.lowercased() else {
             return false
         }
         return ownDomain != senderDomain
@@ -887,11 +944,12 @@ struct ReaderPane: View {
     }
 
     private func scrubMenu(_ message: MailMessage) -> some View {
-        let senderEmail = MailAddresses.extract(message.sender).first ?? message.sender
+        let senderEmail = (MailAddresses.extract(message.sender).first ?? message.sender.trimmingCharacters(in: .whitespacesAndNewlines)).lowercased()
         let senderDisplayName = displayName(message.sender)
-        let matches = state.rows.filter {
-            $0.folderID == message.folderID &&
-            (MailAddresses.extract($0.sender).first?.lowercased() == senderEmail.lowercased())
+        let matches = state.rows.filter { row in
+            guard row.accountID == message.accountID, row.folderID == message.folderID else { return false }
+            let rowEmail = (MailAddresses.extract(row.sender).first ?? row.sender.trimmingCharacters(in: .whitespacesAndNewlines)).lowercased()
+            return rowEmail == senderEmail
         }
         return Menu {
             Text("发件人净化：\(senderDisplayName)")
@@ -900,14 +958,16 @@ struct ReaderPane: View {
             Button("批量归档该发件人全部邮件 (\(matches.count) 封)") {
                 state.perform(.archive, on: matches)
             }
-            Button("批量移入废件箱 (\(matches.count) 封)") {
-                state.perform(.trash, on: matches)
+            .disabled(matches.isEmpty)
+            Button("批量移入废件箱 (\(matches.count) 封)…") {
+                pendingScrubTrash = ScrubConfirmation(sender: senderDisplayName, messages: matches)
             }
+            .disabled(matches.isEmpty)
         } label: {
             Label("邮件净化", systemImage: "sparkles")
         }
         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-        .help("邮件净化 (Scrub)：批量清理当前发件人在此文件夹的所有历史邮件")
+        .help("邮件净化 (Scrub)：批量清理当前账户下此文件夹中该发件人的历史邮件")
     }
 
     private var isDark: Bool { colorScheme == .dark }
@@ -925,20 +985,6 @@ struct ReaderPane: View {
 
     private func address(_ raw: String) -> String {
         MailAddresses.extract(raw).first ?? raw
-    }
-
-    private func recipientSummary(_ detail: MailDetail?) -> String {
-        guard let detail else { return "收件人信息加载中…" }
-        let to = MailAddresses.extract(detail.to).joined(separator: ", ")
-        let cc = MailAddresses.extract(detail.cc).joined(separator: ", ")
-        var value = "发送给 \(to.isEmpty ? "我" : to)"
-        if !cc.isEmpty { value += "\n抄送 \(cc)" }
-        if let bcc = detail.bcc, !bcc.isEmpty { value += "\n密送 \(bcc)" }
-        return value
-    }
-
-    private func hasRemoteImages(_ html: String) -> Bool {
-        html.range(of: "(?:src|background)\\s*=\\s*['\"]?https?://", options: [.regularExpression, .caseInsensitive]) != nil
     }
 
     private func translateCurrentEmail(_ detail: MailDetail) {
@@ -985,16 +1031,209 @@ struct ReaderPane: View {
         }
     }
 
-    private func printMessage() {
-        guard let webView = bodyWebView else { state.status = "正文尚未就绪"; return }
-        webView.createPDF { result in
-            if case .success(let data) = result, let document = PDFDocument(data: data) {
-                let info = NSPrintInfo.shared
-                let operation = document.printOperation(for: info, scalingMode: .pageScaleDownToFit, autoRotate: true)
-                operation?.showsPrintPanel = true
-                operation?.run()
+    private func printMessage(_ message: MailMessage, detail: MailDetail?) {
+        guard let detail else {
+            state.status = "正文尚未就绪"
+            return
+        }
+        let displayed = memoDisplayHTML.isEmpty ? detail.html : memoDisplayHTML
+        let allowRemote = showRemoteImages || state.preferences.value.loadRemoteImages
+        let plainBody = plainText ? (memoPlainText.isEmpty ? MailHTML.plainText(displayed) : memoPlainText) : nil
+        let translatedSubj = showTranslation ? translatedEmail?.translatedSubject : nil
+        MailPrintJob.present(
+            message: message,
+            detail: detail,
+            translatedSubject: translatedSubj,
+            displayedHTML: displayed,
+            plainTextBody: plainBody,
+            allowRemote: allowRemote,
+            state: state
+        )
+    }
+}
+
+// MARK: - Print support
+
+@MainActor
+private final class MailPrintJob: NSObject, WKNavigationDelegate, WKURLSchemeHandler {
+    private static var activeJob: MailPrintJob?
+
+    private let message: MailMessage
+    private let detail: MailDetail
+    private let translatedSubject: String?
+    private let state: AppState
+    private var webView: WKWebView?
+    private var tasks: [ObjectIdentifier: Task<Void, Never>] = [:]
+    private var completed = false
+    private var fallbackTimer: DispatchWorkItem?
+
+    private init(message: MailMessage, detail: MailDetail, translatedSubject: String?, state: AppState) {
+        self.message = message
+        self.detail = detail
+        self.translatedSubject = translatedSubject
+        self.state = state
+        super.init()
+    }
+
+    static func present(
+        message: MailMessage,
+        detail: MailDetail,
+        translatedSubject: String?,
+        displayedHTML: String,
+        plainTextBody: String?,
+        allowRemote: Bool,
+        state: AppState
+    ) {
+        activeJob?.cancel()
+        let job = MailPrintJob(message: message, detail: detail, translatedSubject: translatedSubject, state: state)
+        activeJob = job
+        job.start(displayedHTML: displayedHTML, plainTextBody: plainTextBody, allowRemote: allowRemote)
+    }
+
+    private func buildPrintableHTML(displayedHTML: String, plainTextBody: String?, allowRemote: Bool) -> String {
+        let subject = MailHTML.escape(message.subject.isEmpty ? "（无主题）" : message.subject)
+        let from = MailHTML.escape(detail.from.isEmpty ? message.sender : detail.from)
+        let to = MailHTML.escape(detail.to)
+        let cc = MailHTML.escape(detail.cc)
+        let date = MailHTML.escape(message.date.mailFull)
+
+        var subjectHTML = "<div id=\"print-subject\">\(subject)</div>"
+        if let translatedSubject, !translatedSubject.isEmpty {
+            subjectHTML += "<div style=\"font-size:14px;font-weight:600;color:#4a4d55;margin:0 0 8px\">\(MailHTML.escape(translatedSubject))</div>"
+        }
+
+        var metaRows = """
+        <div><strong>发件人：</strong>\(from)</div>
+        <div><strong>时间：</strong>\(date)</div>
+        """
+        if !to.isEmpty {
+            metaRows += "<div><strong>收件人：</strong>\(to)</div>"
+        }
+        if !cc.isEmpty {
+            metaRows += "<div><strong>抄送：</strong>\(cc)</div>"
+        }
+
+        let bodyFragment: String
+        if let plainTextBody {
+            bodyFragment = "<pre style=\"white-space:pre-wrap;word-break:break-word;font:13.5px -apple-system,BlinkMacSystemFont,sans-serif;line-height:1.55;margin:0\">\(MailHTML.escape(plainTextBody))</pre>"
+        } else if let doc = MailHTML.parsed(displayedHTML), let root = doc.rootElement() {
+            bodyFragment = MailHTML.clean(root, inline: detail.inline, images: allowRemote, dark: false)
+        } else {
+            bodyFragment = "<pre>\(MailHTML.escape(displayedHTML))</pre>"
+        }
+
+        let imageSources = allowRemote ? "data: mail-inline: https:" : "data: mail-inline:"
+        return """
+        <!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; img-src \(imageSources); style-src 'unsafe-inline'"><style>:root{color-scheme:light}html,body{margin:0;padding:0;color:#1c1d21;background:#ffffff;font:14px -apple-system,BlinkMacSystemFont,sans-serif;line-height:1.45;overflow-wrap:anywhere}#print-root{padding:24px 28px;box-sizing:border-box;width:100%}#print-header{border-bottom:1px solid #dfe1e6;padding-bottom:12px;margin-bottom:16px}#print-subject{font-size:19px;font-weight:700;margin:0 0 8px;color:#111215}#print-meta{font-size:12px;color:#4a4d55;line-height:1.6}img{max-width:100% !important;height:auto !important}table{max-width:100% !important;border-collapse:collapse}blockquote{margin:8px 0;padding:4px 0 4px 12px;border-left:2px solid #dfe1e6;color:#5f6368}pre{white-space:pre-wrap;word-break:break-word}</style></head><body><div id="print-root"><div id="print-header">\(subjectHTML)<div id="print-meta">\(metaRows)</div></div><div id="print-body">\(bodyFragment)</div></div></body></html>
+        """
+    }
+
+    private func start(displayedHTML: String, plainTextBody: String?, allowRemote: Bool) {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.defaultWebpagePreferences.allowsContentJavaScript = false
+        config.setURLSchemeHandler(self, forURLScheme: "mail-inline")
+
+        let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 680, height: 900), configuration: config)
+        view.navigationDelegate = self
+        self.webView = view
+
+        let html = buildPrintableHTML(displayedHTML: displayedHTML, plainTextBody: plainTextBody, allowRemote: allowRemote)
+        view.loadHTMLString(html, baseURL: nil)
+
+        let timeout = DispatchWorkItem { [weak self] in
+            self?.exportAndPrint()
+        }
+        fallbackTimer = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: timeout)
+    }
+
+    func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
+        let key = ObjectIdentifier(task)
+        tasks[key] = Task { @MainActor [weak self] in
+            defer { self?.tasks.removeValue(forKey: key) }
+            guard let self, !self.completed, !Task.isCancelled,
+                  let id = task.request.url?.lastPathComponent,
+                  let file = self.detail.inline.first(where: { $0.id == id }),
+                  let url = task.request.url else {
+                task.didFailWithError(NSError(domain: "MailLite", code: 1))
+                return
+            }
+            do {
+                let data = try await self.state.attachmentData(file, message: self.message)
+                guard !self.completed, !Task.isCancelled, self.tasks[key] != nil,
+                      let mime = MailRasterImage.mimeType(for: data) else {
+                    task.didFailWithError(NSError(domain: "MailLite", code: 2))
+                    return
+                }
+                task.didReceive(URLResponse(url: url, mimeType: mime, expectedContentLength: data.count, textEncodingName: nil))
+                task.didReceive(data)
+                task.didFinish()
+            } catch {
+                guard !self.completed, !Task.isCancelled, self.tasks[key] != nil else { return }
+                task.didFailWithError(NSError(domain: "MailLite", code: 2))
             }
         }
+    }
+
+    func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {
+        tasks.removeValue(forKey: ObjectIdentifier(task))?.cancel()
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            self?.exportAndPrint()
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        exportAndPrint()
+    }
+
+    private func exportAndPrint() {
+        guard !completed, let webView else { return }
+        completed = true
+        fallbackTimer?.cancel()
+        fallbackTimer = nil
+
+        webView.createPDF { [weak self] result in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer {
+                    self.cleanup()
+                    if MailPrintJob.activeJob === self {
+                        MailPrintJob.activeJob = nil
+                    }
+                }
+                switch result {
+                case .success(let data):
+                    guard let document = PDFDocument(data: data),
+                          let operation = document.printOperation(for: NSPrintInfo.shared, scalingMode: .pageScaleDownToFit, autoRotate: true) else {
+                        self.state.status = "无法生成打印文档"
+                        return
+                    }
+                    operation.showsPrintPanel = true
+                    operation.run()
+                case .failure:
+                    self.state.status = "无法生成打印文档"
+                }
+            }
+        }
+    }
+
+    func cancel() {
+        completed = true
+        cleanup()
+    }
+
+    private func cleanup() {
+        fallbackTimer?.cancel()
+        fallbackTimer = nil
+        tasks.values.forEach { $0.cancel() }
+        tasks.removeAll()
+        webView?.navigationDelegate = nil
+        webView?.stopLoading()
+        webView = nil
     }
 }
 
@@ -1082,8 +1321,8 @@ struct MailBodyView: NSViewRepresentable {
         private var measurementTicket = 0
         private var documentReady = false
         private var activeNavigation: WKNavigation?
-        private var sessionOriginals: [String] = []
         var sessionFetched: [String: String] = [:]
+        var sessionAttempted: Set<String> = []
         var sessionCurrentKey = ""
         private var sessionFetchTicket = 0
 
@@ -1097,7 +1336,8 @@ struct MailBodyView: NSViewRepresentable {
                 guard let self, !self.invalidated, !Task.isCancelled,
                       self.tasks[key] != nil, self.documentRevision == revision else { return }
                 guard let id = task.request.url?.lastPathComponent,
-                      let file = self.parent.inline.first(where: { $0.id == id }) else {
+                      let file = self.parent.inline.first(where: { $0.id == id }),
+                      let requestURL = task.request.url else {
                     task.didFailWithError(NSError(domain: "MailLite", code: 1)); return
                 }
                 do {
@@ -1105,7 +1345,7 @@ struct MailBodyView: NSViewRepresentable {
                     guard !self.invalidated, !Task.isCancelled, self.tasks[key] != nil,
                           self.documentRevision == revision else { return }
                     guard let type = MailRasterImage.mimeType(for: data) else { throw MailFailure.response }
-                    task.didReceive(URLResponse(url: task.request.url!, mimeType: type, expectedContentLength: data.count, textEncodingName: nil))
+                    task.didReceive(URLResponse(url: requestURL, mimeType: type, expectedContentLength: data.count, textEncodingName: nil))
                     task.didReceive(data); task.didFinish()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self, weak webView] in
                         guard let self, let webView, !self.invalidated,
@@ -1137,19 +1377,16 @@ struct MailBodyView: NSViewRepresentable {
         /// The session view itself stays cookie-free; only decoded raster bytes that
         /// already passed byte validation enter the document as data URLs.
         func loadSessionImages(_ originals: [String], into view: WKWebView) {
-            guard !invalidated, !originals.isEmpty else { return }
-            sessionOriginals = originals
-            if !sessionFetched.isEmpty {
-                // A theme/paper toggle re-renders; already verified images stay inline.
-                reloadWithSessionImages(sessionFetched, into: view)
-            }
+            let candidates = Array(originals.prefix(8)).filter { !sessionAttempted.contains($0) }
+            guard !invalidated, !candidates.isEmpty else { return }
+            candidates.forEach { sessionAttempted.insert($0) }
             sessionFetchTicket += 1
             let ticket = sessionFetchTicket
             sessionImageWork?.cancel()
             sessionImageWork = Task { @MainActor [weak self, weak view] in
                 guard let self else { return }
                 var updated = false
-                for raw in originals.prefix(8) {
+                for raw in candidates {
                     guard !Task.isCancelled, !self.invalidated, self.sessionFetchTicket == ticket else { break }
                     if self.sessionFetched[raw] != nil { continue }
                     do {
@@ -1164,11 +1401,11 @@ struct MailBodyView: NSViewRepresentable {
             }
         }
 
-        private func reloadWithSessionImages(_ fetched: [String: String], into view: WKWebView?) {
+        func reloadWithSessionImages(_ fetched: [String: String], into view: WKWebView?) {
             guard let view, !invalidated else { return }
             let expanded = MailHTML.document(self.parent.detailHTML, inline: self.parent.inline,
-                                              images: self.parent.allowRemote, dark: self.parent.dark,
-                                              paper: self.parent.paper, sessionImages: fetched)
+                                             images: self.parent.allowRemote, dark: self.parent.dark,
+                                             paper: self.parent.paper, sessionImages: fetched)
             load(expanded, into: view)
         }
 
@@ -1260,8 +1497,9 @@ struct MailBodyView: NSViewRepresentable {
             activeNavigation = nil
         }
 
+        @MainActor
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
-                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+                     decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
             guard let url = navigationAction.request.url,
                   url.absoluteString != "about:blank",
                   !url.absoluteString.isEmpty else {
@@ -1306,11 +1544,20 @@ struct MailBodyView: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ view: WKWebView, coordinator: Coordinator) {
+        let shouldClearBinding = coordinator.parent.webView === view
+        let parentCopy = coordinator.parent
         coordinator.invalidate()
         (view as? EmailBodyWKWebView)?.onContentWidthChanged = nil
         view.uiDelegate = nil
         view.navigationDelegate = nil
         view.stopLoading()
+        if shouldClearBinding {
+            DispatchQueue.main.async {
+                if parentCopy.webView === view {
+                    parentCopy.webView = nil
+                }
+            }
+        }
     }
 
     func updateNSView(_ view: WKWebView, context: Context) {
@@ -1318,15 +1565,25 @@ struct MailBodyView: NSViewRepresentable {
         if let emailView = view as? EmailBodyWKWebView {
             emailView.disableInternalScrollers(in: emailView)
         }
-        if context.coordinator.lastHTML != html {
-            context.coordinator.lastHTML = html
-            context.coordinator.load(html, into: view)
-        } else if height <= 60 {
-            context.coordinator.measure(view)
-        }
         if context.coordinator.sessionCurrentKey != sessionImageKey {
             context.coordinator.sessionCurrentKey = sessionImageKey
             context.coordinator.sessionFetched = [:]
+            context.coordinator.sessionAttempted = []
+            context.coordinator.sessionImageWork?.cancel()
+            context.coordinator.sessionImageWork = nil
+        }
+        if context.coordinator.lastHTML != html {
+            context.coordinator.lastHTML = html
+            if !context.coordinator.sessionFetched.isEmpty {
+                // Keep already-verified session images inline across theme, paper, translation, quote, or remote-image toggles.
+                context.coordinator.reloadWithSessionImages(context.coordinator.sessionFetched, into: view)
+            } else {
+                context.coordinator.load(html, into: view)
+            }
+        } else if height <= 60 {
+            context.coordinator.measure(view)
+        }
+        if sessionImageSources.prefix(8).contains(where: { !context.coordinator.sessionAttempted.contains($0) }) {
             context.coordinator.loadSessionImages(sessionImageSources, into: view)
         }
     }
@@ -1342,6 +1599,15 @@ struct MailBodyView: NSViewRepresentable {
     override init() {
         super.init()
         cleanupStaleDirectories()
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.cleanup()
+            }
+        }
     }
 
     private func cleanupStaleDirectories() {
@@ -1362,7 +1628,7 @@ struct MailBodyView: NSViewRepresentable {
 
     func temporaryFile(name: String, data: Data) throws -> URL {
         // Keep only the most recent few temporary preview folders to avoid accumulating plaintext attachments in /tmp.
-        while createdDirectories.count >= 3 {
+        while createdDirectories.count >= 2 {
             let old = createdDirectories.removeFirst()
             try? FileManager.default.removeItem(at: old)
         }
@@ -1490,9 +1756,10 @@ struct ThreadMessageCard: View {
     @State private var memoKey: String = ""
     @State private var memoRenderedHTML: String = ""
     @State private var memoSessionSources: [String] = []
+    @State private var memoHasRemote: Bool = false
 
     private func bodyRenderKey(_ detail: MailDetail) -> String {
-        "\(detail.message.key):\(showRemoteImages):\(state.preferences.value.loadRemoteImages):\(isDark)"
+        "\(detail.message.key):\(detail.html.utf8.count):\(detail.inline.count):\(showRemoteImages):\(state.preferences.value.loadRemoteImages):\(isDark)"
     }
 
     private var isDark: Bool { colorScheme == .dark }
@@ -1547,6 +1814,7 @@ struct ThreadMessageCard: View {
                 VStack(alignment: .leading, spacing: 10) {
                     MailSentStatusBanner(state: state, message: member)
                     if let detail {
+                        let ready = memoKey == bodyRenderKey(detail)
                         if !conversationIsOutgoing(member, detail: detail, state: state) {
                             MailSourceIPBadge(source: detail.sourceIP)
                         }
@@ -1554,7 +1822,25 @@ struct ThreadMessageCard: View {
                             MailAttachmentSection(files: detail.visibleAttachments, message: member, state: state)
                                 .id(member.key)
                         }
-                        if memoKey == bodyRenderKey(detail) {
+                        if ready && memoHasRemote && !showRemoteImages && !state.preferences.value.loadRemoteImages {
+                            HStack(spacing: 8) {
+                                Image(systemName: "photo.badge.exclamationmark")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(Palette.amber)
+                                Text("已阻止外部图片，保护隐私。")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(Palette.secondaryText)
+                                Spacer()
+                                Button("加载图片") { showRemoteImages = true }
+                                    .buttonStyle(.plain)
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(Palette.accent)
+                                    .fixedSize()
+                            }
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(RoundedRectangle(cornerRadius: 8).fill(Palette.amber.opacity(0.08)))
+                        }
+                        if ready {
                             MailBodyView(html: memoRenderedHTML,
                                          inline: detail.inline, message: member, state: state,
                                          detailHTML: detail.html,
@@ -1614,13 +1900,15 @@ struct ThreadMessageCard: View {
                 let dark = isDark
                 let worker = Task.detached(priority: .userInitiated) {
                     (MailHTML.document(detail.html, inline: detail.inline, images: images, dark: dark),
-                     MailImageDiagnostics.providerSessionSources(detail))
+                     MailImageDiagnostics.providerSessionSources(detail),
+                     MailHTML.containsRemoteImages(detail.html, inline: detail.inline))
                 }
                 let result = await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
                 guard !Task.isCancelled else { return }
                 memoKey = key
                 memoRenderedHTML = result.0
                 memoSessionSources = result.1
+                memoHasRemote = result.2
             } else {
                 _ = await state.loadDetail(member)
             }

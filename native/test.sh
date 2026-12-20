@@ -14,7 +14,8 @@ trap cleanup_test_dir EXIT
 
 # 1. API harness tests
 xcrun swiftc -swift-version 5 -O -parse-as-library -target arm64-apple-macosx14.0 \
-  -framework WebKit -framework CryptoKit -framework ImageIO \
+  -framework WebKit -framework CryptoKit -framework ImageIO -framework Security \
+  "$native_root/Sources/MailProviderPresets.swift" \
   "$native_root/Sources/Models.swift" \
   "$native_root/Sources/MailAppearanceMode.swift" \
   "$native_root/Sources/SenderIdentityModels.swift" \

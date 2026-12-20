@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
     let window: NSWindow
     init(state: AppState, section: Int = 0) {
         self.state = state
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 600),
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 860, height: 640),
                           styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         super.init()
         window.title = "Mail Lite 设置"
@@ -29,73 +29,116 @@ struct SettingsView: View {
     @State private var section = 0
     @State private var signatureAccountID = ""
     @State private var selectedBccAccountID = ""
+    @State private var showingIMAPSheet = false
+    @State private var editingIMAPAccount: MailAccount? = nil
+    @State private var oauthClientID = ZohoOAuthAppConfig.clientID
+    @State private var oauthClientSecret = ZohoOAuthAppConfig.clientSecret
+    @State private var oauthConfigNotice: String?
     init(state: AppState, initialSection: Int = 0) { self.state = state; _section = State(initialValue: initialSection) }
+
+    private let navItems: [(String, String)] = [
+        ("账号", "person.crop.circle"),
+        ("文件夹", "folder"),
+        ("标签", "tag"),
+        ("通知", "bell"),
+        ("阅读与编写", "eyeglasses"),
+        ("假期回复", "sun.max"),
+        ("存储", "internaldrive"),
+        ("签名", "signature"),
+        ("快捷键", "command"),
+        ("邮件追踪", "eye"),
+        ("MCP", "cpu")
+    ]
 
     var body: some View {
         VStack(spacing: 0) {
-            header
-            DividerLine()
-            ScrollView {
-                Group {
-                    switch section {
-                    case 0: accounts
-                    case 1: folders
-                    case 2: labels
-                    case 3: notifications
-                    case 4: reading
-                    case 5: vacation
-                    case 6: storage
-                    case 7: AccountSignatureSettingsView(state: state, initialAccountID: signatureAccountID)
-                    case 8: shortcutsSection
-                    case 9: MailTrackingSettingsView(controller: state.tracking)
-                    default: accounts
+            HStack(spacing: 0) {
+                sidebar
+                    .frame(width: 168)
+                Rectangle()
+                    .fill(Palette.hairline)
+                    .frame(width: 0.75)
+                ScrollView {
+                    Group {
+                        switch section {
+                        case 0: accounts
+                        case 1: folders
+                        case 2: labels
+                        case 3: notifications
+                        case 4: reading
+                        case 5: vacation
+                        case 6: storage
+                        case 7: AccountSignatureSettingsView(state: state, initialAccountID: signatureAccountID)
+                        case 8: shortcutsSection
+                        case 9: MailTrackingSettingsView(controller: state.tracking)
+                        case 10: MCPSettingsView(state: state)
+                        default: accounts
+                        }
                     }
+                    .padding(22)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(22)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             DividerLine()
             footer
         }
         .background(Palette.elevated)
         .frame(minWidth: 680, minHeight: 520)
+        .sheet(isPresented: $showingIMAPSheet) {
+            IMAPAccountEditorView(
+                existingAccount: editingIMAPAccount,
+                onSave: { name, config, password in
+                    if let existing = editingIMAPAccount {
+                        state.updateIMAPSMTPAccount(existing, name: name, config: config, password: password)
+                    } else {
+                        state.addIMAPSMTPAccount(name: name, config: config, password: password)
+                    }
+                    editingIMAPAccount = nil
+                    showingIMAPSheet = false
+                },
+                onCancel: {
+                    editingIMAPAccount = nil
+                    showingIMAPSheet = false
+                }
+            )
+        }
     }
 
-    private var header: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 4) {
-                let items: [(String, String)] = [
-                    ("账号", "person.crop.circle"),
-                    ("文件夹", "folder"),
-                    ("标签", "tag"),
-                    ("通知", "bell"),
-                    ("阅读与编写", "eyeglasses"),
-                    ("假期回复", "sun.max"),
-                    ("存储", "internaldrive"),
-                    ("签名", "signature"),
-                    ("快捷键", "command"),
-                    ("邮件追踪", "eye")
-                ]
-                ForEach(Array(items.enumerated()), id: \.offset) { index, item in
+    private var sidebar: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 3) {
+                ForEach(Array(navItems.enumerated()), id: \.offset) { index, item in
+                    let active = section == index
                     Button {
                         section = index
                     } label: {
-                        HStack(spacing: 5) {
+                        HStack(spacing: 8) {
                             Image(systemName: item.1)
-                                .font(.system(size: 11))
+                                .font(.system(size: 12, weight: active ? .semibold : .regular))
+                                .frame(width: 16, alignment: .center)
                             Text(item.0)
-                                .font(.system(size: 12, weight: section == index ? .semibold : .medium))
+                                .font(.system(size: 12.5, weight: active ? .semibold : .medium))
+                                .lineLimit(1)
+                            Spacer(minLength: 0)
                         }
-                        .foregroundStyle(section == index ? Color.white : Palette.secondaryText)
-                        .padding(.horizontal, 10).padding(.vertical, 5.5)
-                        .background(Capsule().fill(section == index ? Palette.accent : Color.clear))
+                        .foregroundStyle(active ? Color.white : Palette.secondaryText)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(active ? Palette.accent : Color.clear)
+                        )
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
-                Spacer()
             }
-            .padding(.horizontal, 18).padding(.vertical, 10)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 12)
         }
+        .background(Color.primary.opacity(0.02))
     }
 
     private var footer: some View {
@@ -112,14 +155,34 @@ struct SettingsView: View {
 
     private var accounts: some View {
         VStack(alignment: .leading, spacing: 14) {
-            sectionTitle("账号", detail: "每个账号使用独立的 WebKit 会话；移除账号只清理本机数据。")
+            sectionTitle("账号", detail: "支持通用 IMAP / SMTP 邮箱（密码存入 macOS 钥匙串）与 Zoho 独立会话账号；移除账号只清理本机数据。")
             ForEach(state.accounts) { account in
                 HStack(spacing: 12) {
                     Avatar(text: account.name, size: 34)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(account.name).font(.system(size: 13, weight: .semibold))
-                        Text("\(Region.find(account.region)?.name ?? account.region) · \(state.sessions[account.id]?.email ?? "未登录")")
-                            .font(.system(size: 10.5)).foregroundStyle(Palette.secondaryText)
+                        HStack(spacing: 6) {
+                            Text(account.name).font(.system(size: 13, weight: .semibold))
+                            if account.isIMAPSMTP {
+                                Text("IMAP/SMTP")
+                                    .font(.system(size: 9.5, weight: .medium))
+                                    .foregroundStyle(Palette.accent)
+                                    .padding(.horizontal, 5).padding(.vertical, 1.5)
+                                    .background(Capsule().fill(Palette.accent.opacity(0.1)))
+                            } else if state.isZohoOAuth(account) {
+                                Text("OAuth")
+                                    .font(.system(size: 9.5, weight: .medium))
+                                    .foregroundStyle(Palette.mint)
+                                    .padding(.horizontal, 5).padding(.vertical, 1.5)
+                                    .background(Capsule().fill(Palette.mint.opacity(0.12)))
+                            }
+                        }
+                        if let cfg = account.imapSmtp, account.isIMAPSMTP {
+                            Text("\(cfg.email) · \(cfg.imapHost) / \(cfg.smtpHost)")
+                                .font(.system(size: 10.5)).foregroundStyle(Palette.secondaryText)
+                        } else {
+                            Text("\(Region.find(account.region)?.name ?? account.region) · \(state.sessions[account.id]?.email ?? "未登录")")
+                                .font(.system(size: 10.5)).foregroundStyle(Palette.secondaryText)
+                        }
                     }
                     Spacer()
                     if let error = state.accountErrors[account.id] {
@@ -128,22 +191,73 @@ struct SettingsView: View {
                         Chip(text: "已连接", tint: Palette.mint)
                     }
                     Button("签名") { signatureAccountID = account.id; section = 7 }.buttonStyle(GhostButtonStyle())
-                    Button("重新登录") { state.relogin(account) }.buttonStyle(GhostButtonStyle())
+                    if account.isIMAPSMTP {
+                        Button("服务器设置") {
+                            editingIMAPAccount = account
+                            showingIMAPSheet = true
+                        }.buttonStyle(GhostButtonStyle())
+                    } else {
+                        Button(state.isZohoOAuth(account) ? "重新授权" : "重新登录") { state.relogin(account) }.buttonStyle(GhostButtonStyle())
+                    }
                     Button("重命名") { rename(account) }.buttonStyle(GhostButtonStyle())
                     Button("移除") { remove(account) }.buttonStyle(GhostButtonStyle(tint: Palette.rose))
                 }
                 .padding(12)
                 .background(RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(0.03)))
                 .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Palette.hairline, lineWidth: 0.5))
-                PrimarySenderSyncSettingsView(state: state, accountID: account.id)
-                    .id("primary-server-" + account.id)
+                if !account.isIMAPSMTP {
+                    PrimarySenderSyncSettingsView(state: state, accountID: account.id)
+                        .id("primary-server-" + account.id)
+                }
                 AccountSenderIdentitySettingsView(state: state, accountID: account.id)
                     .id(account.id)
             }
-            Button {
-                addAccount()
-            } label: { Label("添加账号…", systemImage: "plus") }
-                .buttonStyle(PrimaryButtonStyle())
+            HStack(spacing: 10) {
+                Button {
+                    state.addZohoOAuthAccount()
+                } label: { Label("Zoho（OAuth 登录）", systemImage: "person.badge.key") }
+                    .buttonStyle(PrimaryButtonStyle())
+                Button {
+                    editingIMAPAccount = nil
+                    showingIMAPSheet = true
+                } label: { Label("添加通用邮箱（IMAP / SMTP）", systemImage: "envelope.badge.shield.half.filled") }
+                    .buttonStyle(GhostButtonStyle(tint: Palette.accent))
+                Button {
+                    addAccount()
+                } label: { Label("Zoho（网页登录）…", systemImage: "plus") }
+                    .buttonStyle(GhostButtonStyle())
+            }
+            SettingsCard(
+                title: "Zoho OAuth 应用凭据",
+                detail: "在 api-console.zoho.com 创建 Server-based Applications 客户端（回调地址：http://127.0.0.1:53682/oauth/callback，开启 Multi-DC）后填入。"
+            ) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text("Client ID").font(.system(size: 11.5)).foregroundStyle(Palette.secondaryText).frame(width: 82, alignment: .leading)
+                        TextField("1000.XXXX", text: $oauthClientID)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11.5, design: .monospaced))
+                    }
+                    HStack(spacing: 8) {
+                        Text("Client Secret").font(.system(size: 11.5)).foregroundStyle(Palette.secondaryText).frame(width: 82, alignment: .leading)
+                        SecureField("填入 Server-based Client Secret", text: $oauthClientSecret)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11.5, design: .monospaced))
+                    }
+                    HStack(spacing: 10) {
+                        Button("保存") {
+                            ZohoOAuthAppConfig.saveOverride(clientID: oauthClientID, clientSecret: oauthClientSecret)
+                            oauthConfigNotice = ZohoOAuthAppConfig.isConfigured ? "已保存 Zoho OAuth 应用凭据" : "已清除自定义凭据"
+                        }
+                        .buttonStyle(GhostButtonStyle(tint: Palette.accent))
+                        if let notice = oauthConfigNotice {
+                            Text(notice).font(.system(size: 11)).foregroundStyle(Palette.secondaryText)
+                        } else if !ZohoOAuthAppConfig.isConfigured {
+                            Text("尚未配置 Client ID / Client Secret").font(.system(size: 11)).foregroundStyle(Palette.tertiaryText)
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -673,7 +787,7 @@ struct DraftsView: View {
                                 Spacer()
                                 Button("继续编辑") { state.editDraft(draft) }.buttonStyle(GhostButtonStyle(tint: Palette.accent))
                                 Button("删除") {
-                                    try? state.draftStore.remove(draft.id)
+                                    _ = state.deleteDraft(draft)
                                     reload()
                                 }.buttonStyle(GhostButtonStyle(tint: Palette.rose))
                             }

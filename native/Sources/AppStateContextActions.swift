@@ -1,10 +1,13 @@
+import AppKit
+import Darwin
 import Foundation
+import UniformTypeIdentifiers
 
 /// The sole definition of message-list menu commands (not the reader/toolbar).
 enum MailContextCommand: String, CaseIterable, Identifiable {
-    case sender, subject, reply, replyAll, forward, spam, delete, reminder, pin
+    case sender, subject, reply, replyAll, forward, spam, delete, reminder, pin, export
     var id: String { rawValue }
-    func title(pinned: Bool = false, reminded: Bool = false) -> String {
+    func title(pinned: Bool = false, reminded: Bool = false, selectionCount: Int = 1) -> String {
         switch self {
         case .sender: return "列出发自该发件人的邮件"
         case .subject: return "列出该主题的邮件"
@@ -15,7 +18,35 @@ enum MailContextCommand: String, CaseIterable, Identifiable {
         case .delete: return "删除"
         case .reminder: return reminded ? "修改提醒…" : "设置提醒…"
         case .pin: return pinned ? "取消固定" : "固定邮件"
+        case .export: return selectionCount > 1 ? "导出选中的 \(selectionCount) 封邮件…" : "导出邮件…"
         }
+    }
+}
+
+enum MailMessageExport {
+    static func filename(for message: MailMessage) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        let datePrefix = formatter.string(from: message.date)
+
+        let forbidden = CharacterSet(charactersIn: "/\\:*?\"<>|")
+            .union(.controlCharacters)
+            .union(.newlines)
+        let cleaned = message.subject.unicodeScalars
+            .map { forbidden.contains($0) ? " " : String($0) }
+            .joined()
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        let base = cleaned.isEmpty ? "邮件-\(message.id)" : String(cleaned.prefix(80)).trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        return "\(datePrefix) - \(base).eml"
+    }
+
+    static func saveSingle(_ data: Data, to url: URL) throws {
+        try data.write(to: url, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        let quarantine = "0001;\(String(Int(Date().timeIntervalSince1970), radix: 16));Mail Lite;\(UUID().uuidString)"
+        _ = quarantine.withCString { setxattr(url.path, "com.apple.quarantine", $0, strlen($0), 0, 0) }
     }
 }
 
@@ -220,5 +251,118 @@ enum MailContextSearch: String {
             status = "邮件读取失败，请重试：\((error as? MailFailure)?.label ?? error.localizedDescription)"
             return false
         }
+    }
+
+    func fetchRawMessageData(_ message: MailMessage) async throws -> Data {
+        if fixture {
+            let eml = """
+            From: \(message.sender)\r
+            Subject: \(message.subject)\r
+            Date: \(ISO8601DateFormatter().string(from: message.date))\r
+            MIME-Version: 1.0\r
+            Content-Type: text/plain; charset=utf-8\r
+            \r
+            \(message.preview)\r
+            """
+            return Data(eml.utf8)
+        }
+        guard let account = accounts.first(where: { $0.id == message.accountID }) else { throw MailFailure.auth }
+        if account.isIMAPSMTP {
+            let (config, password) = try imapCredentials(for: account)
+            let context = try await mailbox(account)
+            guard let folder = context.folders.first(where: { $0.id == message.folderID }) ?? context.inbox else { throw MailFailure.folder }
+            return try await IMAPClient.fetchRawMessage(message: message, folder: folder, config: config, password: password)
+        }
+        let context = try await mailbox(account)
+        let value: [String: Any]
+        if let credential = ZohoOAuthCredential.find(email: context.email),
+           credential.accountID == message.remoteID,
+           message.origin.host?.lowercased() == "mail.\(credential.region.lowercased())" {
+            value = try await ZohoOAuthManager.shared.objectRequest(
+                path: "messages/\(message.id)/originalmessage",
+                credential: credential
+            )
+        } else {
+            let web = webSession(account)
+            try await web.ready()
+            let token = try await api.csrf(web.store, origin: message.origin)
+            let url = message.origin.appendingPathComponent("api/accounts/\(message.remoteID)/messages/\(message.id)/originalmessage")
+            guard let result = try await api.browserRequest(url, csrf: token, browser: web.webView, responseLimit: 48 * 1024 * 1024) as? [String: Any] else {
+                throw MailFailure.response
+            }
+            value = result
+        }
+        guard value["messageId"] == nil || Trust.numericID(value["messageId"]) == message.id,
+              let raw = value["content"] as? String, !raw.isEmpty else {
+            throw MailFailure.response
+        }
+        return Data(raw.utf8)
+    }
+
+    func exportMessages(_ messages: [MailMessage]) {
+        var seen = Set<String>()
+        let targets = messages.filter { seen.insert($0.key).inserted }
+        guard !targets.isEmpty else { return }
+
+        if targets.count == 1, let target = targets.first {
+            let panel = NSSavePanel()
+            panel.title = "导出邮件"
+            panel.nameFieldStringValue = MailMessageExport.filename(for: target)
+            panel.canCreateDirectories = true
+            if let emlType = UTType(filenameExtension: "eml") {
+                panel.allowedContentTypes = [emlType]
+            }
+            guard panel.runModal() == .OK, let destination = panel.url else { return }
+            status = "正在导出邮件…"
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    let data = try await self.fetchRawMessageData(target)
+                    try MailMessageExport.saveSingle(data, to: destination)
+                    self.status = "已导出邮件：\(destination.lastPathComponent)"
+                } catch {
+                    self.status = "导出邮件失败：\((error as? MailFailure)?.label ?? error.localizedDescription)"
+                }
+            }
+            return
+        }
+
+        let panel = NSOpenPanel()
+        panel.title = "选择导出目录"
+        panel.prompt = "导出 \(targets.count) 封邮件"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let directory = panel.url else { return }
+        status = "正在导出邮件 (0/\(targets.count))…"
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let result = await self.exportMessages(targets, toDirectory: directory)
+            if result.failed == 0 {
+                self.status = "已导出 \(result.exported) 封邮件到 \(directory.lastPathComponent)"
+            } else if result.exported > 0 {
+                self.status = "已导出 \(result.exported)/\(targets.count) 封邮件（\(result.failed) 封失败）"
+            } else {
+                self.status = "导出邮件失败，请检查网络连接后重试"
+            }
+        }
+    }
+
+    @discardableResult
+    func exportMessages(_ messages: [MailMessage], toDirectory directory: URL) async -> (exported: Int, failed: Int) {
+        var seen = Set<String>()
+        let targets = messages.filter { seen.insert($0.key).inserted }
+        var exported = 0, failed = 0
+        for (index, message) in targets.enumerated() {
+            status = "正在导出邮件 (\(index + 1)/\(targets.count))…"
+            do {
+                let data = try await fetchRawMessageData(message)
+                _ = try MailAttachmentExport.save(data, name: MailMessageExport.filename(for: message), directory: directory)
+                exported += 1
+            } catch {
+                failed += 1
+            }
+        }
+        return (exported, failed)
     }
 }

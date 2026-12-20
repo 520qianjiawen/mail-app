@@ -21,7 +21,9 @@ enum MailComposeSource {
             source.html.range(of: "imagedata", options: .caseInsensitive) != nil ||
             source.html.range(of: "cid:", options: .caseInsensitive) != nil ||
             source.html.range(of: "mail-inline:", options: .caseInsensitive) != nil ||
-            source.html.range(of: "/zm/", options: .caseInsensitive) != nil
+            source.html.range(of: "/zm/", options: .caseInsensitive) != nil ||
+            source.html.range(of: "/mail/imagedisplay", options: .caseInsensitive) != nil ||
+            source.html.range(of: "/mail/imagesignature", options: .caseInsensitive) != nil
     }
 
     @MainActor static func prepare(_ original: MailDraft, state: AppState) async throws -> MailDraft {

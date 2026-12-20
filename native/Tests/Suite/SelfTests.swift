@@ -219,6 +219,7 @@ import WebKit
     runMailSyncPolicyTests { condition, label in require(condition, label) }
     runMailUnreadCounterTests { condition, label in require(condition, label) }
     runComposeFormattingTests { condition, label in require(condition, label) }
+    runZohoOAuthTests { condition, label in require(condition(), label) }
     try? FileManager.default.removeItem(at:temp)
     print("PASS: \(checks) native model, cache persistence/isolation, outbox queue, preferences migration, action payloads, body HTML, reply identity, cookie scope and trust checks.")
 }

@@ -17,6 +17,7 @@ import UserNotifications
             return
         }
         buildMenu()
+        applyFallbackDockIconIfNeeded()
         state = AppState(fixture: false)
         state.applySavedAppearance()
         let root = RootView(state: state)
@@ -77,15 +78,34 @@ import UserNotifications
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
-        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier,
-              let key = response.notification.request.content.userInfo[MailReminderPolicy.userInfoKey] as? String else {
+        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else {
             completionHandler(); return
         }
-        Task { @MainActor [weak self] in
-            if let self, self.state?.openMessageReminder(key) == true {
-                self.window?.makeKeyAndOrderFront(nil)
-                NSApp.activate(ignoringOtherApps: true)
+        let userInfo = response.notification.request.content.userInfo
+        if let key = userInfo[MailReminderPolicy.userInfoKey] as? String {
+            Task { @MainActor [weak self] in
+                if let self, self.state?.openMessageReminder(key) == true {
+                    self.window?.makeKeyAndOrderFront(nil)
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+                completionHandler()
             }
+            return
+        }
+        if let key = userInfo[Notifier.messageKeyUserInfoKey] as? String {
+            Task { @MainActor [weak self] in
+                if let self {
+                    _ = self.state?.openMessageFromNotification(key)
+                    self.window?.makeKeyAndOrderFront(nil)
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+                completionHandler()
+            }
+            return
+        }
+        Task { @MainActor [weak self] in
+            self?.window?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
             completionHandler()
         }
     }
@@ -102,6 +122,18 @@ import UserNotifications
         state?.preferences.value.width = window.frame.width
         state?.preferences.value.height = window.frame.height
         state?.preferences.save()
+    }
+
+    private func applyFallbackDockIconIfNeeded() {
+        guard Bundle.main.url(forResource: "Assets", withExtension: "car") == nil,
+              let iconURL = Bundle.main.url(forResource: "MailLite", withExtension: "icns"),
+              let icon = NSImage(contentsOf: iconURL) else { return }
+        let tile = NSApp.dockTile
+        let view = NSImageView(frame: NSRect(origin: .zero, size: tile.size))
+        view.image = icon
+        view.imageScaling = .scaleProportionallyUpOrDown
+        tile.contentView = view
+        tile.display()
     }
 
     // MARK: Menu
@@ -237,6 +269,10 @@ import UserNotifications
     @objc private func previousMail() { state.nextMessage(-1) }
     @objc private func selectAllMail() { state.selectAllRows() }
     @objc private func closeReader() { state.closeReader() }
+}
+
+if MailMCPStdioBridge.runIfRequested() {
+    Darwin.exit(0)
 }
 
 MainActor.assumeIsolated {

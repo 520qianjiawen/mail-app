@@ -10,10 +10,11 @@ struct MailUploadProgress {
     var uploadedBytes: Int64 = 0
     var totalBytes: Int64
     var awaitingSend = false
+    var hasAttachments = true
 
     var fraction: Double { totalBytes > 0 ? min(1, max(0, Double(completedBytes + uploadedBytes) / Double(totalBytes))) : 0 }
     var label: String {
-        if awaitingSend { return "附件上传完成，正在提交发送…" }
+        if awaitingSend { return hasAttachments ? "附件上传完成，正在提交发送…" : "正在提交发送…" }
         let size = ByteCountFormatter.string(fromByteCount: min(totalBytes, completedBytes + uploadedBytes), countStyle: .file)
         let total = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
         return "上传 \(fileIndex)/\(fileCount)：\(fileName) · \(size) / \(total) · \(Int(fraction * 100))%"

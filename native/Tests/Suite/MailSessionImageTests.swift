@@ -11,6 +11,8 @@ import Foundation
         ("https://mail.zoho.com/zm/ImageDisplay?mode=inline&cid=a@b", origin),
         ("//us4-zmud.zoho.com/zm/ImageDisplay?mode=inline", origin),
         ("/zm/ImageDisplay?na=1", origin),
+        ("/mail/ImageDisplay?na=1", origin),
+        ("https://mail.zoho.com/mail/ImageDisplay?na=1", origin),
         ("https://us4-zmud.zoho.com/zm/ImageDisplay?mode=inline&cid=a@b", nil),
     ]
     for (raw, base) in accepted {
@@ -19,6 +21,7 @@ import Foundation
     let rejected: [(String, URL?)] = [
         ("https://tracker.example.test/zm/ImageDisplay?a=1", origin),
         ("https://us4-zmud.zoho.com/attach/download?id=1", origin),
+        ("/attach/download?id=1", origin),
         ("http://us4-zmud.zoho.com/zm/ImageDisplay", origin),
         ("https://user:pass@us4-zmud.zoho.com/zm/ImageDisplay", origin),
         ("https://us4-zmud.zoho.com:8443/zm/ImageDisplay", origin),

@@ -89,7 +89,8 @@ struct MailDetail: Codable, Sendable {
             var pending: [XMLNode] = [root]
             while let node = pending.popLast() {
                 if let element = node as? XMLElement {
-                    if element.name?.lowercased() == "img", let raw = MailInlineImageReference.imageSource(from: element),
+                    if ["img", "v:imagedata", "imagedata"].contains(element.name?.lowercased() ?? ""),
+                       let raw = MailInlineImageReference.imageSource(from: element),
                        let file = MailInlineImageReference.attachment(for: raw, alt: element.attribute(forName: "alt")?.stringValue, inline: inline) {
                         referenced.insert(file.id)
                     }
@@ -111,6 +112,11 @@ struct MailDetail: Codable, Sendable {
     }
 }
 enum MailAddresses {
+    private static let addressRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: "[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9](?:[A-Z0-9-]*[A-Z0-9])?(?:\\.[A-Z0-9](?:[A-Z0-9-]*[A-Z0-9])?)+",
+        options: .caseInsensitive
+    )
+
     static func safeHeaderValue(_ raw: String?) -> String? {
         guard let raw, raw.utf8.count <= 16384 else { return nil }
         let value = raw.replacingOccurrences(of: "\r?\n[ \t]+", with: " ", options: .regularExpression).trimmingCharacters(in: .whitespaces)
@@ -118,25 +124,84 @@ enum MailAddresses {
         return value
     }
 
-    static func validated(_ text:String)->[String]? {
-        guard !text.contains("\n"),!text.contains("\r") else{return nil}
-        let values=text.split(whereSeparator:{$0=="," || $0==";"}).map{$0.trimmingCharacters(in:.whitespacesAndNewlines)}.filter{!$0.isEmpty}
-        var result:[String]=[]
-        for value in values {
-            let addresses=extract(value);guard addresses.count==1 else{return nil}
-            let address=addresses[0]
-            if value != address {
-                guard let start=value.firstIndex(of:"<"),value.last==">",String(value[value.index(after:start)..<value.index(before:value.endIndex)])==address,!value[..<start].contains("@"),!value[..<start].contains(">") else{return nil}
+    private static func splitAddressList(_ text: String) -> [String]? {
+        var items: [String] = []
+        var current = ""
+        var inQuotes = false
+        var escaped = false
+        for ch in text {
+            if escaped {
+                current.append(ch)
+                escaped = false
+                continue
             }
-            if !result.contains(where:{$0.lowercased()==address.lowercased()}) {result.append(address)}
-        };return result
+            if ch == "\\" && inQuotes {
+                current.append(ch)
+                escaped = true
+                continue
+            }
+            if ch == "\"" {
+                inQuotes.toggle()
+                current.append(ch)
+                continue
+            }
+            if !inQuotes && (ch == "," || ch == ";") {
+                let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { items.append(trimmed) }
+                current = ""
+                continue
+            }
+            current.append(ch)
+        }
+        if inQuotes || escaped { return nil }
+        let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { items.append(trimmed) }
+        return items
     }
-    static func extract(_ text:String) -> [String] {
-        let pattern = "[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9](?:[A-Z0-9-]*[A-Z0-9])?(?:\\.[A-Z0-9](?:[A-Z0-9-]*[A-Z0-9])?)+"
-        guard let regex = try? NSRegularExpression(pattern:pattern,options:.caseInsensitive) else { return [] }
+
+    private static func hasUnquotedAngleBracket(_ prefix: Substring) -> Bool {
+        var inQuotes = false
+        var escaped = false
+        for ch in prefix {
+            if escaped { escaped = false; continue }
+            if ch == "\\" && inQuotes { escaped = true; continue }
+            if ch == "\"" { inQuotes.toggle(); continue }
+            if !inQuotes && (ch == "<" || ch == ">") { return true }
+        }
+        return inQuotes || escaped
+    }
+
+    static func validated(_ text: String) -> [String]? {
+        guard !text.contains("\n"), !text.contains("\r"),
+              let values = splitAddressList(text) else { return nil }
+        var result: [String] = []
+        for value in values {
+            let addresses = extract(value)
+            guard addresses.count == 1 else { return nil }
+            let address = addresses[0]
+            if value != address {
+                guard value.last == ">",
+                      let start = value.lastIndex(of: "<") else { return nil }
+                let bracketed = value[value.index(after: start)..<value.index(before: value.endIndex)]
+                    .trimmingCharacters(in: .whitespaces)
+                let prefix = value[..<start]
+                guard bracketed == address,
+                      !prefix.contains("@"),
+                      !hasUnquotedAngleBracket(prefix) else { return nil }
+            }
+            if !result.contains(where: { $0.lowercased() == address.lowercased() }) {
+                result.append(address)
+            }
+        }
+        return result
+    }
+
+    static func extract(_ text: String) -> [String] {
+        guard text.contains("@"), let regex = addressRegex else { return [] }
         var seen = Set<String>()
-        return regex.matches(in:text,range:NSRange(text.startIndex...,in:text)).compactMap { match in
-            guard let range = Range(match.range,in:text) else { return nil }; let address = String(text[range])
+        return regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { match in
+            guard let range = Range(match.range, in: text) else { return nil }
+            let address = String(text[range])
             return seen.insert(address.lowercased()).inserted ? address : nil
         }
     }
@@ -219,11 +284,51 @@ enum MailHTML {
             b == 32 || b == 62 || b == 47 || b == 9 || b == 10 || b == 13
         }
 
+        func isSelfClosingTag(from start: Int) -> Bool {
+            var k = start
+            var quote: UInt8 = 0
+            while k < count {
+                let b = utf8[k]
+                if quote != 0 {
+                    if b == quote { quote = 0 }
+                } else if b == 34 || b == 39 { // '"' or '\''
+                    quote = b
+                } else if b == b_greater {
+                    var slashPos = k - 1
+                    while slashPos >= start && (utf8[slashPos] == 32 || utf8[slashPos] == 9 || utf8[slashPos] == 10 || utf8[slashPos] == 13) {
+                        slashPos -= 1
+                    }
+                    guard slashPos >= start && utf8[slashPos] == b_slash else { return false }
+                    if slashPos == start { return true }
+                    let prev = utf8[slashPos - 1]
+                    return prev == 32 || prev == 9 || prev == 10 || prev == 13 || prev == 34 || prev == 39
+                }
+                k += 1
+            }
+            return false
+        }
+
         var i = 0
         var anchorDepth = 0
 
         while i < count {
             if utf8[i] == b_less && i + 1 < count {
+                // Preserve HTML comments verbatim without altering anchorDepth
+                if i + 3 < count && utf8[i + 1] == 33 && utf8[i + 2] == 45 && utf8[i + 3] == 45 {
+                    var k = i + 4
+                    while k + 2 < count {
+                        if utf8[k] == 45 && utf8[k + 1] == 45 && utf8[k + 2] == b_greater {
+                            k += 3
+                            break
+                        }
+                        k += 1
+                    }
+                    let endIdx = min(count, k)
+                    result.append(contentsOf: utf8[i..<endIdx])
+                    i = endIdx
+                    continue
+                }
+
                 let next = utf8[i + 1]
                 let c1 = next | 0x20
 
@@ -238,8 +343,8 @@ enum MailHTML {
                         i += 8
                         continue
                     } else if isTagDelim(delim) { // "<center "
-                        result.append(contentsOf: "<span style=\"display:block;text-align:center\" ".utf8)
-                        i += 8
+                        result.append(contentsOf: "<span style=\"display:block;text-align:center\"".utf8)
+                        i += 7
                         continue
                     }
                 }
@@ -260,7 +365,9 @@ enum MailHTML {
 
                 // Check <a ...
                 if c1 == 97 && i + 2 < count && isTagDelim(utf8[i + 2]) {
-                    anchorDepth += 1
+                    if !isSelfClosingTag(from: i + 2) {
+                        anchorDepth += 1
+                    }
                     result.append(utf8[i])
                     i += 1
                     continue
@@ -389,6 +496,113 @@ enum MailHTML {
         return Double(trimmed)
     }
 
+    private static func isSafeHTTPS(_ url: URL) -> Bool {
+        url.scheme?.lowercased() == "https" && url.user == nil && url.password == nil
+    }
+
+    private static func isTrackingBeaconDimension(_ value: String?) -> Bool {
+        guard var trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !trimmed.isEmpty else { return false }
+        if trimmed.hasSuffix("px") { trimmed.removeLast(2) }
+        trimmed = trimmed.trimmingCharacters(in: .whitespaces)
+        return trimmed == "0" || trimmed == "1"
+    }
+
+    private static func isTrackingBeacon(_ element: XMLElement) -> Bool {
+        let w = element.attributes?.first(where: { $0.name?.lowercased() == "width" })?.stringValue
+        let h = element.attributes?.first(where: { $0.name?.lowercased() == "height" })?.stringValue
+        return isTrackingBeaconDimension(w) && isTrackingBeaconDimension(h)
+    }
+
+    private static func splitCSSDeclarations(_ style: String) -> [Substring] {
+        var results: [Substring] = []
+        var start = style.startIndex
+        var idx = start
+        var parenDepth = 0
+        var quote: Character?
+        while idx < style.endIndex {
+            let ch = style[idx]
+            if let q = quote {
+                if ch == q { quote = nil }
+            } else if ch == "\"" || ch == "'" {
+                quote = ch
+            } else if ch == "(" {
+                parenDepth += 1
+            } else if ch == ")" {
+                parenDepth = max(0, parenDepth - 1)
+            } else if ch == ";" && parenDepth == 0 {
+                let slice = style[start..<idx]
+                if !slice.isEmpty { results.append(slice) }
+                start = style.index(after: idx)
+            }
+            idx = style.index(after: idx)
+        }
+        if start < style.endIndex {
+            results.append(style[start..<style.endIndex])
+        }
+        return results
+    }
+
+    private static func stripImportant(_ raw: String) -> (value: String, important: String) {
+        if let range = raw.range(of: "\\s*!\\s*important\\s*$", options: [.regularExpression, .caseInsensitive]) {
+            let clean = raw[..<range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+            return (clean, " !important")
+        }
+        return (raw.trimmingCharacters(in: .whitespacesAndNewlines), "")
+    }
+
+    /// Detects whether the HTML contains external HTTPS images (including CSS background
+    /// images) that can actually be loaded when the user allows remote images.
+    static func containsRemoteImages(_ html: String, inline: [MailAttachment] = []) -> Bool {
+        if let rootElement = parsed(html)?.rootElement() {
+            var pending: [XMLNode] = [rootElement]
+            while let node = pending.popLast() {
+                if let element = node as? XMLElement {
+                    let tag = (element.name ?? "").lowercased()
+                    if ["img", "v:imagedata", "imagedata"].contains(tag) {
+                        let alt = element.attributes?.first(where: { $0.name?.lowercased() == "alt" })?.stringValue
+                        let raw = MailInlineImageReference.imageSource(from: element) ?? ""
+                        if MailInlineImageReference.attachment(for: raw, alt: alt, inline: inline) == nil,
+                           !isTrackingBeacon(element),
+                           !MailInlineImageReference.isProviderDisplayURL(raw),
+                           let url = URL(string: raw), isSafeHTTPS(url) {
+                            return true
+                        }
+                    }
+                    if ["td", "th", "table", "body"].contains(tag),
+                       let bg = element.attribute(forName: "background")?.stringValue,
+                       MailInlineImageReference.attachment(for: bg, inline: inline) == nil,
+                       let url = URL(string: bg), isSafeHTTPS(url) {
+                        return true
+                    }
+                    if let style = element.attribute(forName: "style")?.stringValue {
+                        for item in splitCSSDeclarations(style) {
+                            let pieces = item.split(separator: ":", maxSplits: 1)
+                            guard pieces.count == 2 else { continue }
+                            let prop = pieces[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                            guard prop == "background" || prop == "background-image" else { continue }
+                            let rawVal = String(pieces[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+                            if let urlStr = MailInlineImageReference.extractURLFromStyle(rawVal),
+                               MailInlineImageReference.attachment(for: urlStr, inline: inline) == nil,
+                               safeCSSBackgroundURL(urlStr) != nil {
+                                return true
+                            }
+                        }
+                    }
+                }
+                pending.append(contentsOf: node.children ?? [])
+            }
+            if html.range(of: "<style\\b[^>]*>[\\s\\S]*?background(?:-image)?\\s*:[^;{}]*url\\s*\\(\\s*['\"]?https://", options: [.regularExpression, .caseInsensitive]) != nil {
+                return true
+            }
+            return false
+        }
+        return html.range(
+            of: "(?:(?:src|background)\\s*=\\s*['\"]?https://|background(?:-image)?\\s*:[^;>]*url\\s*\\(\\s*['\"]?https://)",
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
+    }
+
     private static func sanitizeDeclarations(
         _ value: String,
         tag: String? = nil,
@@ -396,41 +610,43 @@ enum MailHTML {
         images: Bool = false,
         dark: Bool = false
     ) -> String {
-        value.split(separator: ";").compactMap { item -> String? in
+        splitCSSDeclarations(value).compactMap { item -> String? in
             let pieces = item.split(separator: ":", maxSplits: 1)
             guard pieces.count == 2 else { return nil }
             let property = pieces[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let raw = pieces[1].trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawWithImportant = pieces[1].trimmingCharacters(in: .whitespacesAndNewlines)
+            let (raw, importantSuffix) = stripImportant(rawWithImportant)
+            guard !raw.isEmpty else { return nil }
             if property == "background-image" {
                 if raw.lowercased().contains("gradient(") && SignatureHTML.safeCSSValue(raw) {
-                    return "background-image:" + raw
+                    return "background-image:" + raw + importantSuffix
                 }
                 if let urlStr = MailInlineImageReference.extractURLFromStyle(raw),
                    let file = MailInlineImageReference.attachment(for: urlStr, inline: inline) {
-                    return "background-image:url(mail-inline://message/\(file.id))"
+                    return "background-image:url(mail-inline://message/\(file.id))" + importantSuffix
                 } else if images, let urlStr = MailInlineImageReference.extractURLFromStyle(raw),
                           let safeURL = safeCSSBackgroundURL(urlStr) {
-                    return "background-image:url('\(safeURL)')"
+                    return "background-image:url('\(safeURL)')" + importantSuffix
                 }
                 return nil
             }
             if property == "background" {
                 if raw.lowercased().contains("gradient(") && SignatureHTML.safeCSSValue(raw) {
-                    return "background:" + raw
+                    return "background:" + raw + importantSuffix
                 }
                 if raw.range(of: "url\\s*\\(", options: [.regularExpression, .caseInsensitive]) != nil {
                     if let urlStr = MailInlineImageReference.extractURLFromStyle(raw),
                        let file = MailInlineImageReference.attachment(for: urlStr, inline: inline) {
-                        return "background-image:url(mail-inline://message/\(file.id))"
+                        return "background-image:url(mail-inline://message/\(file.id))" + importantSuffix
                     } else if images, let urlStr = MailInlineImageReference.extractURLFromStyle(raw),
                               let safeURL = safeCSSBackgroundURL(urlStr) {
-                        return "background-image:url('\(safeURL)')"
+                        return "background-image:url('\(safeURL)')" + importantSuffix
                     }
                     return nil
                 }
                 guard raw.range(of: "url|expression|@|\\\\|[<>]", options: [.regularExpression, .caseInsensitive]) == nil else { return nil }
-                guard dark else { return "background-color:" + raw }
-                return "background-color:" + (mapDarkBackground(raw) ?? raw)
+                guard dark else { return "background-color:" + raw + importantSuffix }
+                return "background-color:" + (mapDarkBackground(raw) ?? raw) + importantSuffix
             }
             guard allowedCSSProperties.contains(property),
                   raw.range(of: "url|expression|@|\\\\|[<>]", options: [.regularExpression, .caseInsensitive]) == nil else { return nil }
@@ -442,18 +658,18 @@ enum MailHTML {
                tag == nil || ["table", "td", "th", "div", "p", "center"].contains(tag!) {
                 return "width:100%;max-width:\(Int(px.rounded()))px"
             }
-            guard dark else { return property + ":" + raw }
+            guard dark else { return property + ":" + raw + importantSuffix }
             switch property {
             case "color":
-                return "color:" + (mapDarkForeground(raw) ?? raw)
+                return "color:" + (mapDarkForeground(raw) ?? raw) + importantSuffix
             case "background-color":
-                return "background-color:" + (mapDarkBackground(raw) ?? raw)
+                return "background-color:" + (mapDarkBackground(raw) ?? raw) + importantSuffix
             case "border-color", "border-top-color", "border-right-color", "border-bottom-color", "border-left-color":
-                return property + ":" + (mapDarkBorder(raw) ?? raw)
+                return property + ":" + (mapDarkBorder(raw) ?? raw) + importantSuffix
             case "border", "border-top", "border-right", "border-bottom", "border-left":
-                return property + ":" + mapDarkShorthand(raw)
+                return property + ":" + mapDarkShorthand(raw) + importantSuffix
             default:
-                return property + ":" + raw
+                return property + ":" + raw + importantSuffix
             }
         }.joined(separator: ";")
     }
@@ -578,15 +794,18 @@ enum MailHTML {
             } else if name == "width", ["table", "td", "th", "div", "center"].contains(tag),
                       let px = pixelLength(value), px > 320 {
                 extraStyleDeclarations.append("width:100%;max-width:\(Int(px.rounded()))px")
-            } else if ["title","alt","colspan","rowspan","width","height","align","valign","bgcolor"].contains(name), value.count <= 500 {
+            } else if ["title","alt","colspan","rowspan","width","height","align","valign"].contains(name), value.count <= 500 {
                 attributes += " \(name)=\"\(escape(value))\""
+            } else if name == "bgcolor", value.count <= 500 {
+                let mapped = dark ? (mapDarkBackground(value) ?? value) : value
+                attributes += " bgcolor=\"\(escape(mapped))\""
             } else if tag == "table", ["cellpadding", "cellspacing", "border"].contains(name),
                       let amount = Int(value), (0...100).contains(amount) {
                 attributes += " \(name)=\"\(amount)\""
             } else if ["td","th","table","body"].contains(tag), name == "background" {
                 if let file = MailInlineImageReference.attachment(for: value, inline: inline) {
                     attributes += " background=\"mail-inline://message/\(file.id)\""
-                } else if images, let url = URL(string: value), url.scheme == "https", url.user == nil, url.password == nil {
+                } else if images, let url = URL(string: value), isSafeHTTPS(url) {
                     attributes += " background=\"\(escape(url.absoluteString))\""
                 }
             } else if name == "style" {
@@ -607,14 +826,12 @@ enum MailHTML {
         if ["img", "v:imagedata", "imagedata"].contains(tag) {
             let alt = element.attributes?.first(where: { $0.name?.lowercased() == "alt" })?.stringValue
             let raw = MailInlineImageReference.imageSource(from: element) ?? ""
-            let w = element.attributes?.first(where: { $0.name?.lowercased() == "width" })?.stringValue?.trimmingCharacters(in: .whitespaces)
-            let h = element.attributes?.first(where: { $0.name?.lowercased() == "height" })?.stringValue?.trimmingCharacters(in: .whitespaces)
-            let isBeacon = (w == "1" && h == "1") || (w == "0" && h == "0")
+            let isBeacon = isTrackingBeacon(element)
             var source:String?
             if let file = MailInlineImageReference.attachment(for: raw, alt: alt, inline: inline) { source = "mail-inline://message/\(file.id)" }
             else if raw.range(of:"^data:image/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=\\s]+$",options:[.regularExpression,.caseInsensitive]) != nil { source = raw }
             else if let cached = sessionImages[raw] { source = "data:\(MailRasterImage.mimeType(for: Data(base64Encoded:cached) ?? Data()) ?? "image/png");base64,\(cached)" }
-            else if images, !isBeacon, !MailInlineImageReference.isProviderDisplayURL(raw), let url = URL(string:raw), url.scheme == "https", url.user == nil, url.password == nil { source = url.absoluteString }
+            else if images, !isBeacon, !MailInlineImageReference.isProviderDisplayURL(raw), let url = URL(string:raw), isSafeHTTPS(url) { source = url.absoluteString }
             if let source { attributes += " src=\"\(escape(source))\"" }
         }
         if ["br","hr","img"].contains(tag) { return "<\(tag)\(attributes)>" }
@@ -624,25 +841,83 @@ enum MailHTML {
     }
     // MARK: - Dark mode colour mapping
 
+    private static func parseChannelValue(_ token: String) -> Double? {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasSuffix("%"), let pct = Double(trimmed.dropLast()) {
+            return min(1, max(0, pct / 100.0))
+        }
+        guard let num = Double(trimmed) else { return nil }
+        return min(1, max(0, num / 255.0))
+    }
+
+    private static func parseAlphaValue(_ token: String) -> Double? {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasSuffix("%"), let pct = Double(trimmed.dropLast()) {
+            return min(1, max(0, pct / 100.0))
+        }
+        guard let num = Double(trimmed) else { return nil }
+        return min(1, max(0, num))
+    }
+
     static func components(_ raw: String) -> (Double, Double, Double)? {
-        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if value == "transparent" || value == "inherit" || value == "initial" { return nil }
+        let (stripped, _) = stripImportant(raw)
+        let value = stripped.lowercased()
+        if ["transparent", "inherit", "initial", "unset", "currentcolor", "none"].contains(value) {
+            return nil
+        }
         if value.hasPrefix("#") {
             let hex = String(value.dropFirst())
-            if hex.count == 3, let r = UInt8(String(hex[hex.startIndex]) + String(hex[hex.startIndex]), radix: 16),
-               let g = UInt8(String(hex[hex.index(hex.startIndex, offsetBy: 1)]) + String(hex[hex.index(hex.startIndex, offsetBy: 1)]), radix: 16),
-               let b = UInt8(String(hex[hex.index(hex.startIndex, offsetBy: 2)]) + String(hex[hex.index(hex.startIndex, offsetBy: 2)]), radix: 16) {
-                return (Double(r) / 255, Double(g) / 255, Double(b) / 255)
+            if hex.count == 3 || hex.count == 4 {
+                let chars = Array(hex)
+                if hex.count == 4,
+                   let a = UInt8(String([chars[3], chars[3]]), radix: 16),
+                   Double(a) / 255.0 < 0.15 {
+                    return nil
+                }
+                if let r = UInt8(String([chars[0], chars[0]]), radix: 16),
+                   let g = UInt8(String([chars[1], chars[1]]), radix: 16),
+                   let b = UInt8(String([chars[2], chars[2]]), radix: 16) {
+                    return (Double(r) / 255.0, Double(g) / 255.0, Double(b) / 255.0)
+                }
             }
-            if (hex.count == 6 || hex.count == 8), let number = UInt32(hex.prefix(6), radix: 16) {
-                return (Double((number >> 16) & 0xff) / 255, Double((number >> 8) & 0xff) / 255, Double(number & 0xff) / 255)
+            if hex.count == 6 || hex.count == 8 {
+                if hex.count == 8,
+                   let a = UInt8(hex.suffix(2), radix: 16),
+                   Double(a) / 255.0 < 0.15 {
+                    return nil
+                }
+                if let number = UInt32(hex.prefix(6), radix: 16) {
+                    return (
+                        Double((number >> 16) & 0xff) / 255.0,
+                        Double((number >> 8) & 0xff) / 255.0,
+                        Double(number & 0xff) / 255.0
+                    )
+                }
             }
+            return nil
         }
-        if value.hasPrefix("rgb") {
-            let digits = value.components(separatedBy: CharacterSet.decimalDigits.inverted).filter { !$0.isEmpty }
-            if digits.count >= 3, let r = Double(digits[0]), let g = Double(digits[1]), let b = Double(digits[2]) {
-                return (min(1, r / 255), min(1, g / 255), min(1, b / 255))
+        if value.hasPrefix("rgb(") || value.hasPrefix("rgba(") {
+            guard let open = value.firstIndex(of: "("),
+                  let close = value.lastIndex(of: ")"),
+                  open < close else { return nil }
+            let inside = value[value.index(after: open)..<close]
+            let slashParts = inside.split(separator: "/", maxSplits: 1)
+            let channelSource = String(slashParts[0])
+            let tokens = channelSource
+                .split(whereSeparator: { $0 == "," || $0.isWhitespace })
+                .map(String.init)
+            guard tokens.count >= 3,
+                  let r = parseChannelValue(tokens[0]),
+                  let g = parseChannelValue(tokens[1]),
+                  let b = parseChannelValue(tokens[2]) else { return nil }
+            if slashParts.count == 2 {
+                if let a = parseAlphaValue(String(slashParts[1])), a < 0.15 { return nil }
+            } else if tokens.count >= 4 {
+                if let a = parseAlphaValue(tokens[3]), a < 0.15 { return nil }
             }
+            return (r, g, b)
         }
         let named: [String: (Double, Double, Double)] = [
             "white": (1, 1, 1), "black": (0, 0, 0), "red": (1, 0, 0), "green": (0, 0.5, 0),
@@ -685,7 +960,7 @@ enum MailHTML {
     }
 
     static func mapDarkShorthand(_ raw: String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: "#[0-9a-fA-F]{3,8}|rgba?\\([^)]*\\)") else { return raw }
+        guard let regex = try? NSRegularExpression(pattern: "#[0-9a-fA-F]{3,8}|rgba?\\([^)]*\\)", options: .caseInsensitive) else { return raw }
         var result = raw
         for match in regex.matches(in: raw, range: NSRange(raw.startIndex..., in: raw)).reversed() {
             guard let range = Range(match.range, in: result) else { continue }
@@ -700,13 +975,32 @@ enum MailHTML {
         return "#3a3b41"
     }
 
+    static func unescape(_ text: String) -> String {
+        text.replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&amp;", with: "&")
+    }
+
     static func plainText(_ html:String) -> String {
         // Image bytes carry no text; parsing them dominates the cost on quoted replies.
         let html = MailDataImageTokens.extract(html).html
-        let fragment=parsed(html)?.rootElement().map{clean($0,inline:[],images:false)} ?? escape(html)
-        let breaks = fragment.replacingOccurrences(of:"<(br|/p|/div|/tr)[^>]*>",with:"\n",options:[.regularExpression,.caseInsensitive])
-        guard let document = parsed(breaks) else { return breaks.replacingOccurrences(of:"<[^>]*>",with:"",options:.regularExpression) }
-        return document.rootElement()?.stringValue ?? ""
+        let fragment = parsed(html)?.rootElement().map { clean($0, inline: [], images: false) } ?? escape(html)
+        let formatted = fragment
+            .replacingOccurrences(of: "</t[dh][^>]*>", with: "\t", options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(
+                of: "<(br|hr|/p|/div|/tr|/li|/ul|/ol|/h[1-6]|/blockquote|/pre|/table)[^>]*>",
+                with: "\n",
+                options: [.regularExpression, .caseInsensitive]
+            )
+            .replacingOccurrences(of: "<[^>]*>", with: "", options: .regularExpression)
+        return unescape(formatted)
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\t+\n", with: "\n", options: .regularExpression)
+            .replacingOccurrences(of: "[ \t]+\n", with: "\n", options: .regularExpression)
+            .replacingOccurrences(of: "\n{3,}", with: "\n\n", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Strips editor signature (data-ml-signature) and quote history (data-ml-quote) elements,

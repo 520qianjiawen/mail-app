@@ -34,10 +34,27 @@ private func contextDetail(_ message: MailMessage) -> MailDetail {
 }
 
 @MainActor func runMailContextMenuTests(_ require: (Bool, String) -> Void) async {
-    require(MailContextCommand.allCases.map(\.rawValue) == ["sender", "subject", "reply", "replyAll", "forward", "spam", "delete", "reminder", "pin"],
-            "message-list command definition contains only the nine requested commands; no tabs, windows, read, flag, folder, label, archive, offline or snooze")
+    require(MailContextCommand.allCases.map(\.rawValue) == ["sender", "subject", "reply", "replyAll", "forward", "spam", "delete", "reminder", "pin", "export"],
+            "message-list command definition contains the ten requested commands including export")
     require(MailContextCommand.replyAll.title() == "回复所有人" && MailContextCommand.pin.title() == "固定邮件" && MailContextCommand.pin.title(pinned: true) == "取消固定", "menu uses requested reply-all and fixed-mail wording")
     require(MailContextCommand.reminder.title() == "设置提醒…" && MailContextCommand.reminder.title(reminded: true) == "修改提醒…", "reminder label reflects existing reminder")
+    require(MailContextCommand.export.title() == "导出邮件…" && MailContextCommand.export.title(selectionCount: 3) == "导出选中的 3 封邮件…", "export label reflects single and multi selection")
+
+    // Export filename sanitization and batch EML directory export
+    let exportState = contextState { contextDetail($0) }
+    let tricky = contextMessage(exportState, id: "901", subject: "Re: ABS / Pellet: Line*2026?")
+    let exportedName = MailMessageExport.filename(for: tricky)
+    require(exportedName.hasSuffix(".eml") && !exportedName.contains("/") && !exportedName.contains(":"),
+            "exported EML filename strips unsafe path characters")
+    let exportDir = FileManager.default.temporaryDirectory.appendingPathComponent("mail-export-test-\(UUID().uuidString)")
+    try? FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: exportDir) }
+    let dupA = contextMessage(exportState, id: "902", subject: "Same Subject")
+    let dupB = contextMessage(exportState, id: "903", subject: "Same Subject")
+    let exportResult = await exportState.exportMessages([dupA, dupB], toDirectory: exportDir)
+    let savedFiles = (try? FileManager.default.contentsOfDirectory(atPath: exportDir.path)) ?? []
+    require(exportResult.exported == 2 && exportResult.failed == 0 && savedFiles.count == 2 && savedFiles.allSatisfy { $0.hasSuffix(".eml") },
+            "batch EML export saves deduplicated .eml files without overwriting")
 
     // Every compose mode captures clicked A while selected B is active, then C is
     // selected during the fetch. No polling, timeout or current-detail handoff.

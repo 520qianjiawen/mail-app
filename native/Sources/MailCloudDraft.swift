@@ -58,8 +58,15 @@ enum MailCloudDraft {
                 draft.htmlBody = snapshot.html; draft.htmlSignature = snapshot.signature; draft.body = snapshot.text
                 var value = draft
                 if var source = value.source, ["reply", "replyAll", "edit"].contains(value.mode), source.rfcMessageID == nil, !state.fixture {
-                    let session = state.webSession(account)
-                    let headers = try await state.api.headers(source.message, store: session.store, browser: session.webView)
+                    let headers: [String: String]
+                    if let credential = ZohoOAuthCredential.find(email: context.email),
+                       credential.accountID == source.message.remoteID,
+                       let oauth = try? await state.api.oauthHeaders(source.message, credential: credential) {
+                        headers = oauth
+                    } else {
+                        let session = state.webSession(account)
+                        headers = try await state.api.headers(source.message, store: session.store, browser: session.webView)
+                    }
                     try check()
                     source.rfcMessageID = MailCloudDraft.validHeader(headers["message-id"])
                     source.rfcReferences = MailCloudDraft.validHeader(headers["references"])
@@ -67,15 +74,26 @@ enum MailCloudDraft {
                     value.source = source; draft.source = source
                 }
                 var payload = try MailCloudDraft.payload(value, html: snapshot.outgoingHTML)
+                let oauthCred = state.fixture ? nil : ZohoOAuthCredential.find(email: context.email)
                 var uploads: [[String: String]] = []
                 if !state.fixture {
-                    let session = state.webSession(account)
-                    try await session.ready(); try check()
-                    for file in attachments {
-                        let bytes = try Data(contentsOf: file)
-                        uploads.append(try await state.api.upload(bytes, name: file.lastPathComponent, message: reference,
-                                                               store: session.store, browser: session.webView))
-                        try check()
+                    if let oauthCred {
+                        for file in attachments {
+                            let bytes = try Data(contentsOf: file)
+                            uploads.append(try await ZohoOAuthManager.shared.uploadAttachment(
+                                data: bytes, fileName: file.lastPathComponent, isInline: false, credential: oauthCred
+                            ))
+                            try check()
+                        }
+                    } else {
+                        let session = state.webSession(account)
+                        try await session.ready(); try check()
+                        for file in attachments {
+                            let bytes = try Data(contentsOf: file)
+                            uploads.append(try await state.api.upload(bytes, name: file.lastPathComponent, message: reference,
+                                                                   store: session.store, browser: session.webView))
+                            try check()
+                        }
                     }
                 }
                 if !uploads.isEmpty { payload["attachments"] = uploads }
@@ -86,6 +104,8 @@ enum MailCloudDraft {
                 if state.fixture {
                     guard let hook = state.cloudDraftSaveHook else { throw MailFailure.rejected }
                     id = try await hook(draft, payload)
+                } else if let oauthCred {
+                    id = try await state.api.oauthSaveDraft(payload, context: context, credential: oauthCred)
                 } else {
                     let session = state.webSession(account)
                     id = try await state.api.saveDraft(payload, context: context, store: session.store, browser: session.webView)
@@ -103,6 +123,8 @@ enum MailCloudDraft {
                         if state.fixture {
                             guard let hook = state.cloudDraftRemoveHook else { retained.append(previous); continue }
                             try await hook(previous)
+                        } else if let oauthCred {
+                            try await state.api.oauthRemoveDraftCopy(previous, context: context, credential: oauthCred)
                         } else {
                             let session = state.webSession(account)
                             try await state.api.removeDraftCopy(previous, context: context, store: session.store, browser: session.webView)

@@ -77,7 +77,7 @@ final class MailCache {
         var s:OpaquePointer?;guard sqlite3_prepare_v2(database,"SELECT payload FROM catalogs",-1,&s,nil)==SQLITE_OK else{return []};defer{sqlite3_finalize(s)}
         var values:[MailboxSession]=[]
         while sqlite3_step(s)==SQLITE_ROW {
-            guard let bytes=sqlite3_column_blob(s,0),let value=try? JSONDecoder().decode(MailboxSession.self,from:Data(bytes:bytes,count:Int(sqlite3_column_bytes(s,0)))),accounts.contains(value.accountID),Trust.mail(value.origin),Trust.numericID(value.remoteID) != nil else{continue}
+            guard let bytes=sqlite3_column_blob(s,0),let value=try? JSONDecoder().decode(MailboxSession.self,from:Data(bytes:bytes,count:Int(sqlite3_column_bytes(s,0)))),accounts.contains(value.accountID),Trust.accountOrigin(value.origin),Trust.numericID(value.remoteID) != nil else{continue}
             values.append(value)
         };return values
     }

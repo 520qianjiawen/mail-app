@@ -31,6 +31,20 @@ import Foundation
     state.open(older)
     require(state.messageStore[older.key]?.unread == false, "opening actual unread member marks that member read in local fixture path")
     require(state.messageStore[newest.key]?.unread == false, "member read operation does not change another member's canonical state")
+
+    // List-row click on a collapsed conversation marks all unread conversation members read in one click.
+    older.unread = true; newest.unread = true
+    state.messageStore = [newest.key: newest, older.key: older]
+    state.rebuildRows()
+    require(state.rows.first?.unread == true, "collapsed conversation row starts unread")
+    state.openConversationFromList(state.rows[0])
+    state.rebuildRows()
+    require(state.messageStore[newest.key]?.unread == false && state.messageStore[older.key]?.unread == false && state.rows.first?.unread == false,
+            "clicking collapsed conversation row clears unread across all conversation members immediately")
+    if let firstOAuth = ZohoOAuthStore.shared.all().first {
+        require(ZohoOAuthCredential.find(email: firstOAuth.email.uppercased()) != nil,
+                "OAuth credential lookup succeeds case-insensitively for configured accounts")
+    }
     await Task.yield()
     _ = state.shutdown()
 }

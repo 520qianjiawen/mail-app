@@ -62,6 +62,7 @@ import Foundation
         let epoch = signatureAccountEpoch[accountID, default: 0], lifetime = signatureFetchLifetime
         let options: [MailSignature]
         if let hook = signatureFetchHook { options = try await hook(account, from) }
+        else if account.isIMAPSMTP { return [] }
         else if fixture { return cachedRemoteSignatures(accountID: accountID, from: from) }
         else {
             let context = try await mailbox(account), web = webSession(account)

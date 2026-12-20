@@ -132,39 +132,18 @@ enum MailTranslationKeychain {
     private static let service = "local.mail-lite.native.translation-keys"
 
     static func load(for engine: MailTranslationEngine) -> String {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: engine.rawValue,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess, let data = item as? Data,
+        guard let data = LocalSecretStore.shared.load(service: service, account: engine.rawValue),
               let key = String(data: data, encoding: .utf8) else { return "" }
         return key.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static func save(_ key: String, for engine: MailTranslationEngine) {
         let clean = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        let base: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: engine.rawValue
-        ]
         if clean.isEmpty {
-            SecItemDelete(base as CFDictionary)
+            LocalSecretStore.shared.delete(service: service, account: engine.rawValue)
             return
         }
-        let data = Data(clean.utf8)
-        let update = SecItemUpdate(base as CFDictionary, [kSecValueData as String: data] as CFDictionary)
-        if update == errSecItemNotFound {
-            var add = base
-            add[kSecValueData as String] = data
-            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            SecItemAdd(add as CFDictionary, nil)
-        }
+        LocalSecretStore.shared.save(Data(clean.utf8), service: service, account: engine.rawValue)
     }
 }
 

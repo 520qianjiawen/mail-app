@@ -16,6 +16,9 @@ struct Region: Sendable {
 
 struct MailAccount: Codable, Hashable, Sendable, Identifiable {
     var id: String, name: String, region: String
+    var kind: MailAccountKind? = nil
+    var imapSmtp: IMAPSMTPConfig? = nil
+    var isIMAPSMTP: Bool { kind == .imapSmtp && imapSmtp != nil }
     var dataIdentifier: UUID {
         let hex = SHA256.hash(data: Data(("MailLite.Native." + id).utf8)).map { String(format: "%02x", $0) }.joined()
         return UUID(uuidString: "\(hex.prefix(8))-\(hex.dropFirst(8).prefix(4))-\(hex.dropFirst(12).prefix(4))-\(hex.dropFirst(16).prefix(4))-\(hex.dropFirst(20).prefix(12))")!
@@ -26,6 +29,14 @@ enum Trust {
     static func mail(_ url: URL?) -> Bool {
         guard let url, url.scheme == "https", url.user == nil, url.password == nil, url.port == nil else { return false }
         return Region.all.contains { url.host == "mail.\($0.domain)" }
+    }
+    static func imapOrigin(_ url: URL?) -> Bool {
+        guard let url, let scheme = url.scheme?.lowercased(), ["imap", "imaps"].contains(scheme),
+              let host = url.host, !host.isEmpty, url.user == nil, url.password == nil else { return false }
+        return true
+    }
+    static func accountOrigin(_ url: URL?) -> Bool {
+        mail(url) || imapOrigin(url)
     }
     static func inside(_ url: URL?) -> Bool {
         guard let url else { return false }
@@ -188,6 +199,11 @@ struct NativePreferences: Codable {
     var defaultBccByAccount: [String:String] = [:]
     var translationEngines: [String] = ["bing"]
     var translationTargetLang: String = "zh"
+    var mcpEnabled: Bool = true
+    var mcpPort: Int = 53683
+    var mcpAllowDrafts: Bool = true
+    var mcpAllowMutations: Bool = false
+    var mcpToken: String = ""
 
     init() {}
     init(from decoder: Decoder) throws {
@@ -226,6 +242,12 @@ struct NativePreferences: Codable {
         defaultBccByAccount = (try? c.decodeIfPresent([String:String].self, forKey: .defaultBccByAccount)) ?? [:]
         translationEngines = (try? c.decodeIfPresent([String].self, forKey: .translationEngines)) ?? ["bing"]
         translationTargetLang = (try? c.decodeIfPresent(String.self, forKey: .translationTargetLang)) ?? "zh"
+        mcpEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .mcpEnabled)) ?? true
+        let decodedPort = (try? c.decodeIfPresent(Int.self, forKey: .mcpPort)) ?? 53683
+        mcpPort = (1024...65535).contains(decodedPort) ? decodedPort : 53683
+        mcpAllowDrafts = (try? c.decodeIfPresent(Bool.self, forKey: .mcpAllowDrafts)) ?? true
+        mcpAllowMutations = (try? c.decodeIfPresent(Bool.self, forKey: .mcpAllowMutations)) ?? false
+        mcpToken = (try? c.decodeIfPresent(String.self, forKey: .mcpToken)) ?? ""
     }
 }
 
@@ -327,8 +349,8 @@ final class PreferenceFile {
         } else { value = .init(); imported = false }
         var seen = Set<String>()
         value.accounts = value.accounts.filter {
-            $0.id.range(of: "^[a-z0-9-]{1,64}$", options: .regularExpression) != nil && Region.find($0.region) != nil && seen.insert($0.id).inserted
-        }.map { .init(id: $0.id, name: Trust.text($0.name, limit: 80), region: $0.region) }
+            $0.id.range(of: "^[a-z0-9-]{1,64}$", options: .regularExpression) != nil && ($0.isIMAPSMTP || Region.find($0.region) != nil) && seen.insert($0.id).inserted
+        }.map { .init(id: $0.id, name: Trust.text($0.name, limit: 80), region: $0.region, kind: $0.kind, imapSmtp: $0.imapSmtp) }
         value.width = min(2560, max(960, value.width.isFinite ? value.width : 1280))
         value.height = min(1600, max(640, value.height.isFinite ? value.height : 850))
     }

@@ -96,25 +96,25 @@ enum MailOfficialFailure: Error {
 
     private func officialRequest(url: URL, context: MailboxSession, store: WKWebsiteDataStore,
                                  browser: WKWebView, contentType: String, uploadDomain: String? = nil) async throws -> URLRequest {
-        guard Trust.mail(context.origin), Trust.mail(browser.url), browser.url?.host == context.origin.host,
+        guard Trust.mail(context.origin), let originHost = context.origin.host, Trust.mail(browser.url), browser.url?.host == originHost,
               url.scheme == "https", url.user == nil, url.password == nil, url.port == nil else { throw MailFailure.auth }
         if let uploadDomain {
-            guard let region = Region.all.first(where: { $0.origin.host == context.origin.host }),
+            guard let region = Region.all.first(where: { $0.origin.host == originHost }),
                   uploadDomain.hasSuffix("." + region.domain), url.host == uploadDomain,
                   ["/uploadImage", "/uploadTemp"].contains(url.path) else { throw MailFailure.auth }
         } else {
-            guard url.host == context.origin.host, url.path == "/zm/MailSendAPI" else { throw MailFailure.auth }
+            guard url.host == originHost, url.path == "/zm/MailSendAPI" else { throw MailFailure.auth }
         }
         let token = try await csrf(store, origin: context.origin)
         let cookies = await store.httpCookieStore.allCookies()
-        guard Trust.mail(browser.url), browser.url?.host == context.origin.host else { throw MailFailure.auth }
+        guard Trust.mail(browser.url), browser.url?.host == originHost else { throw MailFailure.auth }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"; request.httpShouldHandleCookies = false
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue(contentType, forHTTPHeaderField: "Content-Type")
         request.setValue(browser.customUserAgent ?? "Mozilla/5.0", forHTTPHeaderField: "User-Agent")
         request.setValue(context.origin.appendingPathComponent("zm/").absoluteString, forHTTPHeaderField: "Referer")
-        request.setValue("https://" + context.origin.host!, forHTTPHeaderField: "Origin")
+        request.setValue("https://" + originHost, forHTTPHeaderField: "Origin")
         request.setValue(Self.cookieHeader(cookies, for: url), forHTTPHeaderField: "Cookie")
         request.setValue("zmrcsr=" + token, forHTTPHeaderField: "X-ZCSRF-TOKEN")
         return request

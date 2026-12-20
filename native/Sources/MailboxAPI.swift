@@ -17,6 +17,25 @@ import WebKit
         let identities = SenderIdentityDiscovery.parse(primary: email, accountName: remote?["displayName"], rows: sendDetails, allowedAddresses: addresses)
         return .init(accountID:account.id,remoteID:id,email:email,origin:origin,folders:folders,addresses:addresses,senderIdentities:identities)
     }
+    func oauthDiscover(account: MailAccount, credential: ZohoOAuthCredential) async throws -> MailboxSession {
+        guard let origin = credential.mailOrigin, Trust.mail(origin), Trust.numericID(credential.accountID) != nil else {
+            throw MailFailure.response
+        }
+        let accountRows = (try? await ZohoOAuthManager.shared.discoverAccounts(credential: credential)) ?? []
+        let remote = accountRows.first { Trust.numericID($0["accountId"]) == credential.accountID }
+            ?? accountRows.first { ($0["primaryEmailAddress"] as? String)?.lowercased() == credential.email.lowercased() }
+            ?? accountRows.first
+        let id = Trust.numericID(remote?["accountId"]) ?? credential.accountID
+        let email = MailAddresses.extract(Trust.text(remote?["primaryEmailAddress"], limit: 320)).first ?? credential.email
+        let folderRows = try await ZohoOAuthManager.shared.listRequest(path: "folders", credential: credential)
+        let folders = folderRows.compactMap(MailFolder.parse)
+        guard folders.contains(where: { $0.systemName == "Inbox" }) else { throw MailFailure.folder }
+        let sendDetails = remote?["sendMailDetails"] as? [[String: Any]] ?? []
+        let aliases = sendDetails.flatMap { MailAddresses.extract(Trust.text($0["fromAddress"], limit: 320)) }
+        let addresses = Array(Set([email] + aliases)).sorted()
+        let identities = SenderIdentityDiscovery.parse(primary: email, accountName: remote?["displayName"], rows: sendDetails, allowedAddresses: addresses)
+        return .init(accountID: account.id, remoteID: id, email: email, origin: origin, folders: folders, addresses: addresses, senderIdentities: identities)
+    }
     func messages(context:MailboxSession,folder:MailFolder,store:WKWebsiteDataStore,browser:WKWebView,start:Int = 1,filter:Int = 0) async throws -> InboxPage {
         guard context.folders.contains(where:{$0.id == folder.id}),Trust.numericID(context.remoteID) != nil else{throw MailFailure.folder}
         var query=["folderId":folder.id,"start":String(max(1,start)),"limit":"100","sortBy":"date","sortorder":"false","status":filter == 1 ? "unread" : "all","includeto":"true"]
@@ -30,7 +49,7 @@ import WebKit
     func listRequest(_ context:MailboxSession,path:String,query:[String:String],store:WKWebsiteDataStore,browser:WKWebView) async throws -> [[String:Any]] {
         // ── NEW: OAuth REST API path ───────────────────────────────────────────
         // Accounts listed in zohoOAuthAccounts use native URLSession + Bearer token.
-        if let credential = zohoOAuthAccounts.first(where: { $0.email == context.email }) {
+        if let credential = ZohoOAuthCredential.find(email: context.email) {
             return try await ZohoOAuthManager.shared.listRequest(path: path, query: query, credential: credential)
         }
         // ── OLD: WebKit session path (original implementation) ─────────────────
@@ -98,6 +117,35 @@ import WebKit
         detail.replyHeadersChecked = true
         return detail
     }
+    func oauthAttachment(_ file: MailAttachment, message: MailMessage, credential: ZohoOAuthCredential) async throws -> Data {
+        guard Trust.mail(message.origin),
+              message.remoteID == credential.accountID,
+              message.origin.host?.lowercased() == "mail.\(credential.region.lowercased())",
+              [message.remoteID, message.folderID, message.id, file.id].allSatisfy({ Trust.numericID($0) != nil }),
+              file.size <= 25 * 1024 * 1024 else { throw MailFailure.response }
+        return try await ZohoOAuthManager.shared.dataRequest(
+            path: "folders/\(message.folderID)/messages/\(message.id)/attachments/\(file.id)",
+            maxBytes: 25 * 1024 * 1024,
+            credential: credential
+        )
+    }
+    func oauthHeaders(_ message: MailMessage, credential: ZohoOAuthCredential) async throws -> [String: String] {
+        guard Trust.mail(message.origin),
+              message.remoteID == credential.accountID,
+              [message.remoteID, message.folderID, message.id].allSatisfy({ Trust.numericID($0) != nil }) else { throw MailFailure.response }
+        let headerObj = try await ZohoOAuthManager.shared.objectRequest(
+            path: "folders/\(message.folderID)/messages/\(message.id)/header",
+            query: ["raw": "false"],
+            credential: credential
+        )
+        if let msgID = headerObj["messageId"], Trust.numericID(msgID) != message.id { throw MailFailure.response }
+        let fields = (headerObj["headerContent"] as? [String: Any]) ?? [:]
+        var value: [String: String] = [:]
+        for (key, content) in fields {
+            value[key.lowercased()] = (content as? [String])?.joined(separator: " ") ?? (content as? String ?? "")
+        }
+        return value
+    }
     func oauthThread(_ message: MailMessage, context: MailboxSession, credential: ZohoOAuthCredential) async throws -> [MailMessage] {
         guard let id = message.threadID, Trust.numericID(id) != nil else { return [message] }
         var result: [MailMessage] = [], start = 1
@@ -153,14 +201,24 @@ import WebKit
         } else {resolved=action}
         if case .move(let id)=resolved {guard context.folders.contains(where:{$0.id==id}) else{throw MailFailure.folder}}
         let payload=try resolved.payload(messages)
-        if let credential = zohoOAuthAccounts.first(where: { $0.email == context.email }) {
+        if let credential = ZohoOAuthCredential.find(email: context.email) {
             try await ZohoOAuthManager.shared.updateMessage(payload: payload, credential: credential)
             return
         }
         let token=try await csrf(store,origin:context.origin)
         _=try await browserRequest(context.origin.appendingPathComponent("api/accounts/\(context.remoteID)/updatemessage"),csrf:token,browser:browser,method:"PUT",body:payload)
     }
+    func oauthSaveDraft(_ body: [String: Any], context: MailboxSession, credential: ZohoOAuthCredential) async throws -> String {
+        guard body["mode"] as? String == "draft", context.addresses.contains(body["fromAddress"] as? String ?? "") else { throw MailFailure.response }
+        let result = try await ZohoOAuthManager.shared.postJSON(path: "messages", body: body, credential: credential)
+        let row = (result as? [String: Any]) ?? (result as? [[String: Any]])?.first
+        guard let id = Trust.numericID(row?["messageId"]) else { throw MailFailure.response }
+        return id
+    }
     func saveDraft(_ body:[String:Any],context:MailboxSession,store:WKWebsiteDataStore,browser:WKWebView) async throws -> String {
+        if let credential = ZohoOAuthCredential.find(email: context.email) {
+            return try await oauthSaveDraft(body, context: context, credential: credential)
+        }
         guard body["mode"] as? String == "draft",context.addresses.contains(body["fromAddress"] as? String ?? "") else{throw MailFailure.response}
         let token=try await csrf(store,origin:context.origin)
         let result=try await browserRequest(context.origin.appendingPathComponent("api/accounts/\(context.remoteID)/messages"),csrf:token,browser:browser,method:"POST",body:body)
@@ -181,7 +239,15 @@ import WebKit
         guard let result=try await browserRequest(messageURL(message,suffix:"header").appending(queryItems:[.init(name:"raw",value:"false")]),csrf:token,browser:browser) as? [String:Any],Trust.numericID(result["messageId"])==message.id,let fields=result["headerContent"] as? [String:Any] else{throw MailFailure.response}
         return fields
     }
+    func oauthRemoveDraftCopy(_ id: String, context: MailboxSession, credential: ZohoOAuthCredential) async throws {
+        guard let draft = context.folders.first(where: { $0.systemName == "Drafts" }), Trust.numericID(id) != nil else { throw MailFailure.folder }
+        try await ZohoOAuthManager.shared.deleteRequest(path: "folders/\(draft.id)/messages/\(id)", query: ["expunge": "false"], credential: credential)
+    }
     func removeDraftCopy(_ id:String,context:MailboxSession,store:WKWebsiteDataStore,browser:WKWebView) async throws {
+        if let credential = ZohoOAuthCredential.find(email: context.email) {
+            try await oauthRemoveDraftCopy(id, context: context, credential: credential)
+            return
+        }
         guard let draft=context.folders.first(where:{$0.systemName=="Drafts"}),Trust.numericID(id) != nil else{throw MailFailure.folder}
         let token=try await csrf(store,origin:context.origin)
         let url=context.origin.appendingPathComponent("api/accounts/\(context.remoteID)/folders/\(draft.id)/messages/\(id)").appending(queryItems:[.init(name:"expunge",value:"false")])

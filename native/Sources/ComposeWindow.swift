@@ -119,6 +119,9 @@ enum ComposeMode: String { case new, reply, replyAll, forward, edit }
     @Published var to: String
     @Published var cc: String
     @Published var bcc: String
+    @Published var toInput: String = ""
+    @Published var ccInput: String = ""
+    @Published var bccInput: String = ""
     @Published var subject: String
     @Published var showCc: Bool
     @Published var showBcc: Bool
@@ -321,8 +324,27 @@ enum ComposeMode: String { case new, reply, replyAll, forward, edit }
 
     // MARK: Send
 
+    func commitPendingRecipients() {
+        func merge(_ pending: inout String, into target: inout String) {
+            let parts = pending.split(whereSeparator: { $0 == "," || $0 == ";" })
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            guard !parts.isEmpty else { pending = ""; return }
+            var values = target.split(whereSeparator: { $0 == "," || $0 == ";" })
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            for part in parts where !values.contains(part) { values.append(part) }
+            target = values.joined(separator: ", ")
+            pending = ""
+        }
+        merge(&toInput, into: &to)
+        merge(&ccInput, into: &cc)
+        merge(&bccInput, into: &bcc)
+    }
+
     func send(schedule: Bool = false, archiveOriginal: Bool = false) {
         guard canSend else { return }
+        commitPendingRecipients()
         if trackingEnabled && !state.tracking.connected {
             status = "请先配置自己的追踪服务，或关闭邮件追踪后发送。"
             return
@@ -420,6 +442,7 @@ enum ComposeMode: String { case new, reply, replyAll, forward, edit }
 
     @discardableResult func persistDraftFlushed() async -> Bool {
         guard draft.state != "sent" else { return true }
+        commitPendingRecipients()
         let snapshot = await editor.flush()
         return persist(snapshot)
     }
@@ -432,6 +455,7 @@ enum ComposeMode: String { case new, reply, replyAll, forward, edit }
 
     @discardableResult func persistUnlessUntouchedFlushed() async -> Bool {
         guard draft.state != "sent" else { return true }
+        commitPendingRecipients()
         let snapshot = await editor.flush()
         if isUntouched(snapshot) {
             discardedAsUntouched = true
@@ -474,8 +498,8 @@ enum ComposeMode: String { case new, reply, replyAll, forward, edit }
 
     var isCompletelyEmptyNewDraft: Bool {
         guard mode == .new else { return false }
-        let hasTo = !to.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let hasCc = !cc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasTo = !to.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !toInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasCc = !cc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !ccInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let hasSubject = !subject.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let hasFiles = !attachments.isEmpty
         // Strip signature/quote blocks before checking body — a new draft with only
@@ -572,7 +596,9 @@ enum ComposeMode: String { case new, reply, replyAll, forward, edit }
             do {
                 let context = try await state.mailbox(account)
                 let session = state.webSession(account)
-                try await session.ready()
+                if ZohoOAuthCredential.find(email: context.email) == nil {
+                    try await session.ready()
+                }
                 let page = try await state.api.messages(context: context, folder: templates,
                                                         store: session.store, browser: session.webView)
                 templateItems = page.messages
@@ -581,12 +607,10 @@ enum ComposeMode: String { case new, reply, replyAll, forward, edit }
     }
 
     func insertTemplate(_ message: MailMessage) {
-        guard let account = state.accounts.first(where: { $0.id == message.accountID }) else { return }
+        guard state.accounts.contains(where: { $0.id == message.accountID }) else { return }
         Task { @MainActor in
             do {
-                let session = state.webSession(account)
-                try await session.ready()
-                let detail = try await state.api.detail(message, store: session.store, browser: session.webView)
+                let detail = try await state.fetchReadingDetail(message)
                 editor.insertHTML(detail.html)
                 status = "已插入模板"
                 scheduleSave()
@@ -1055,7 +1079,7 @@ struct ComposeView: View {
             .padding(.vertical, 7)
             DividerLine()
             HStack(alignment: .top, spacing: 12) {
-                RecipientEditor(title: "收件人", text: $model.to, suggestions: model.state.recipientSuggestions)
+                RecipientEditor(title: "收件人", text: $model.to, input: $model.toInput, suggestions: model.state.recipientSuggestions)
                     .focused($focus, equals: .to)
                 Menu {
                     Toggle("显示抄送", isOn: Binding(get: { model.showCc || !model.cc.trimmed.isEmpty }, set: { model.showCc = $0 || !model.cc.trimmed.isEmpty }))
@@ -1079,12 +1103,12 @@ struct ComposeView: View {
             .padding(.vertical, 7)
             if model.showCc || !model.cc.trimmed.isEmpty {
                 DividerLine()
-                RecipientEditor(title: "抄送", text: $model.cc, suggestions: model.state.recipientSuggestions)
+                RecipientEditor(title: "抄送", text: $model.cc, input: $model.ccInput, suggestions: model.state.recipientSuggestions)
                     .padding(.vertical, 7)
             }
             if model.showBcc || !model.bcc.trimmed.isEmpty {
                 DividerLine()
-                RecipientEditor(title: "密送", text: $model.bcc, suggestions: model.state.recipientSuggestions)
+                RecipientEditor(title: "密送", text: $model.bcc, input: $model.bccInput, suggestions: model.state.recipientSuggestions)
                     .padding(.vertical, 7)
             }
         }
@@ -1337,8 +1361,9 @@ struct ComposeView: View {
 struct RecipientEditor: View {
     let title: String
     @Binding var text: String
+    @Binding var input: String
     let suggestions: (String) -> [String]
-    @State private var input = ""
+    @FocusState private var inputFocused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -1384,9 +1409,13 @@ struct RecipientEditor: View {
                     TextField("添加地址…", text: $input)
                         .textFieldStyle(.plain)
                         .font(.system(size: 12.5))
+                        .focused($inputFocused)
                         .frame(minWidth: 160, alignment: .leading)
                         .padding(.vertical, 2)
                         .onSubmit { commit() }
+                        .onChange(of: inputFocused) { _, focused in
+                            if !focused { commit() }
+                        }
                         .onChange(of: input) { _, value in
                             if value.contains(",") || value.contains(";") { commit() }
                         }

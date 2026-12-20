@@ -32,22 +32,51 @@ import WebKit
 
     // MARK: - Labels
 
+    func oauthLabels(credential: ZohoOAuthCredential) async throws -> [MailLabel] {
+        let rows = try await ZohoOAuthManager.shared.listRequest(path: "labels", credential: credential)
+        return Self.parseLabels(rows)
+    }
+
+    func oauthCreateLabel(name: String, credential: ZohoOAuthCredential) async throws {
+        _ = try await ZohoOAuthManager.shared.postJSON(
+            path: "labels",
+            body: ["labelName": Trust.text(name, limit: 60)],
+            credential: credential
+        )
+    }
+
+    func oauthDeleteLabel(id: String, credential: ZohoOAuthCredential) async throws {
+        guard Trust.numericID(id) != nil else { throw MailFailure.folder }
+        try await ZohoOAuthManager.shared.deleteRequest(path: "labels/\(id)", credential: credential)
+    }
+
+    private static func parseLabels(_ rows: [[String: Any]]) -> [MailLabel] {
+        rows.compactMap { row -> MailLabel? in
+            guard let id = Trust.numericID(row["labelId"] ?? row["id"]) else { return nil }
+            let name = Trust.text(row["labelName"] ?? row["name"] ?? row["displayName"], limit: 60)
+            guard !name.isEmpty else { return nil }
+            return MailLabel(id: id, name: name, color: Trust.text(row["color"] ?? row["labelColor"], limit: 16))
+        }
+    }
+
     func labels(context: MailboxSession, store: WKWebsiteDataStore, browser: WKWebView) async throws -> [MailLabel] {
+        if let credential = ZohoOAuthCredential.find(email: context.email) {
+            return try await oauthLabels(credential: credential)
+        }
         guard Trust.numericID(context.remoteID) != nil else { throw MailFailure.response }
         let token = try await csrf(store, origin: context.origin)
         let url = context.origin.appendingPathComponent("api/accounts/\(context.remoteID)/labels")
         guard let rows = try await browserRequest(url, csrf: token, browser: browser) as? [[String: Any]] else {
             throw MailFailure.response
         }
-        return rows.compactMap { row -> MailLabel? in
-            guard let id = Trust.numericID(row["labelId"] ?? row["id"]) else { return nil }
-            let name = Trust.text(row["labelName"] ?? row["name"], limit: 60)
-            guard !name.isEmpty else { return nil }
-            return MailLabel(id: id, name: name, color: Trust.text(row["color"] ?? row["labelColor"], limit: 16))
-        }
+        return Self.parseLabels(rows)
     }
 
     func createLabel(name: String, context: MailboxSession, store: WKWebsiteDataStore, browser: WKWebView) async throws {
+        if let credential = ZohoOAuthCredential.find(email: context.email) {
+            try await oauthCreateLabel(name: name, credential: credential)
+            return
+        }
         let token = try await csrf(store, origin: context.origin)
         let url = context.origin.appendingPathComponent("api/accounts/\(context.remoteID)/labels")
         _ = try await browserRequest(url, csrf: token, browser: browser, method: "POST",
@@ -55,6 +84,10 @@ import WebKit
     }
 
     func deleteLabel(id: String, context: MailboxSession, store: WKWebsiteDataStore, browser: WKWebView) async throws {
+        if let credential = ZohoOAuthCredential.find(email: context.email) {
+            try await oauthDeleteLabel(id: id, credential: credential)
+            return
+        }
         guard Trust.numericID(id) != nil else { throw MailFailure.folder }
         let token = try await csrf(store, origin: context.origin)
         let url = context.origin.appendingPathComponent("api/accounts/\(context.remoteID)/labels/\(id)")
@@ -63,8 +96,56 @@ import WebKit
 
     // MARK: - Folders
 
+    func oauthCreateFolder(name: String, parent: String?, credential: ZohoOAuthCredential) async throws {
+        var body: [String: Any] = ["folderName": Trust.text(name, limit: 80)]
+        if let parent, Trust.numericID(parent) != nil { body["parentFolderId"] = parent }
+        _ = try await ZohoOAuthManager.shared.postJSON(path: "folders", body: body, credential: credential)
+    }
+
+    func oauthRenameFolder(id: String, name: String, credential: ZohoOAuthCredential) async throws {
+        guard Trust.numericID(id) != nil else { throw MailFailure.folder }
+        _ = try await ZohoOAuthManager.shared.putJSON(
+            path: "folders/\(id)",
+            body: ["mode": "rename", "folderName": Trust.text(name, limit: 80)],
+            credential: credential
+        )
+    }
+
+    func oauthDeleteFolder(id: String, context: MailboxSession, credential: ZohoOAuthCredential) async throws {
+        guard Trust.numericID(id) != nil, context.folders.contains(where: { $0.id == id }),
+              context.folders.first(where: { $0.id == id })?.systemName == nil else { throw MailFailure.folder }
+        try await ZohoOAuthManager.shared.deleteRequest(path: "folders/\(id)", credential: credential)
+    }
+
+    func oauthEmptyFolder(id: String, context: MailboxSession, credential: ZohoOAuthCredential) async throws {
+        guard Trust.numericID(id) != nil, context.folders.contains(where: { $0.id == id }) else { throw MailFailure.folder }
+        try await ZohoOAuthManager.shared.deleteRequest(
+            path: "folders/\(id)/messages",
+            query: ["expunge": "true"],
+            credential: credential
+        )
+    }
+
+    func oauthDeleteForever(_ messages: [MailMessage], context: MailboxSession, credential: ZohoOAuthCredential) async throws {
+        guard !messages.isEmpty, messages.allSatisfy({ $0.accountID == context.accountID && $0.remoteID == context.remoteID }),
+              messages.allSatisfy({ Trust.numericID($0.id) != nil && Trust.numericID($0.folderID) != nil }) else {
+            throw MailFailure.response
+        }
+        for message in messages {
+            try await ZohoOAuthManager.shared.deleteRequest(
+                path: "folders/\(message.folderID)/messages/\(message.id)",
+                query: ["expunge": "true"],
+                credential: credential
+            )
+        }
+    }
+
     func createFolder(name: String, parent: String?, context: MailboxSession,
                       store: WKWebsiteDataStore, browser: WKWebView) async throws {
+        if let credential = ZohoOAuthCredential.find(email: context.email) {
+            try await oauthCreateFolder(name: name, parent: parent, credential: credential)
+            return
+        }
         let token = try await csrf(store, origin: context.origin)
         let url = context.origin.appendingPathComponent("api/accounts/\(context.remoteID)/folders")
         var body: [String: Any] = ["folderName": Trust.text(name, limit: 80)]
@@ -74,6 +155,10 @@ import WebKit
 
     func renameFolder(id: String, name: String, context: MailboxSession,
                       store: WKWebsiteDataStore, browser: WKWebView) async throws {
+        if let credential = ZohoOAuthCredential.find(email: context.email) {
+            try await oauthRenameFolder(id: id, name: name, credential: credential)
+            return
+        }
         guard Trust.numericID(id) != nil else { throw MailFailure.folder }
         let token = try await csrf(store, origin: context.origin)
         let url = context.origin.appendingPathComponent("api/accounts/\(context.remoteID)/folders/\(id)")
@@ -83,6 +168,10 @@ import WebKit
 
     func deleteFolder(id: String, context: MailboxSession,
                       store: WKWebsiteDataStore, browser: WKWebView) async throws {
+        if let credential = ZohoOAuthCredential.find(email: context.email) {
+            try await oauthDeleteFolder(id: id, context: context, credential: credential)
+            return
+        }
         guard Trust.numericID(id) != nil, context.folders.contains(where: { $0.id == id }),
               context.folders.first(where: { $0.id == id })?.systemName == nil else { throw MailFailure.folder }
         let token = try await csrf(store, origin: context.origin)
@@ -94,6 +183,10 @@ import WebKit
     /// the server confirms the request.
     func emptyFolder(id: String, context: MailboxSession,
                      store: WKWebsiteDataStore, browser: WKWebView) async throws {
+        if let credential = ZohoOAuthCredential.find(email: context.email) {
+            try await oauthEmptyFolder(id: id, context: context, credential: credential)
+            return
+        }
         guard Trust.numericID(id) != nil, context.folders.contains(where: { $0.id == id }) else { throw MailFailure.folder }
         let token = try await csrf(store, origin: context.origin)
         let url = context.origin.appendingPathComponent("api/accounts/\(context.remoteID)/folders/\(id)/messages")
@@ -104,6 +197,10 @@ import WebKit
     /// Permanent delete from Trash/Spam. The caller confirms with the user first.
     func deleteForever(_ messages: [MailMessage], context: MailboxSession,
                        store: WKWebsiteDataStore, browser: WKWebView) async throws {
+        if let credential = ZohoOAuthCredential.find(email: context.email) {
+            try await oauthDeleteForever(messages, context: context, credential: credential)
+            return
+        }
         guard !messages.isEmpty, messages.allSatisfy({ $0.accountID == context.accountID && $0.remoteID == context.remoteID }),
               messages.allSatisfy({ Trust.numericID($0.id) != nil && Trust.numericID($0.folderID) != nil }) else {
             throw MailFailure.response

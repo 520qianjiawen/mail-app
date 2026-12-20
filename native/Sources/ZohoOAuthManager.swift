@@ -1,191 +1,483 @@
 import Foundation
 import Security
 
-enum ZohoOAuthKeychain {
-    static func refreshToken(for email: String) throws -> String? {
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "local.mail-lite.native.zoho-oauth",
-            kSecAttrAccount as String: email.lowercased(), kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne]
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = item as? Data,
-              let token = String(data: data, encoding: .utf8), !token.isEmpty else { throw MailFailure.auth }
-        return token
+// MARK: - App-level Server-based OAuth Client Configuration
+
+/// Holds the app-level Zoho Server-based OAuth client configuration.
+/// Per-account credentials (refreshToken, accountID, email, region) are NEVER stored in source;
+/// they live exclusively in the macOS Keychain via `ZohoOAuthStore`.
+enum ZohoOAuthAppConfig {
+    static let callbackHost = "127.0.0.1"
+    static let callbackPort: UInt16 = 53682
+    static let callbackPath = "/oauth/callback"
+    static let redirectURI = "http://\(callbackHost):\(callbackPort)\(callbackPath)"
+
+    /// Scopes required for full native Mail Lite functionality (discovery, folders, messages, send, attachments, labels).
+    static let scopes = [
+        "ZohoMail.accounts.READ",
+        "ZohoMail.folders.ALL",
+        "ZohoMail.messages.ALL",
+        "ZohoMail.tags.ALL"
+    ].joined(separator: ",")
+
+    /// Fill in the Server-based Application client credentials created at https://api-console.zoho.com
+    /// (Client Type: Server-based Applications, Redirect URI: http://127.0.0.1:53682/oauth/callback, Multi-DC enabled).
+    /// Can also be overridden via environment variables `MAIL_LITE_ZOHO_CLIENT_ID` / `MAIL_LITE_ZOHO_CLIENT_SECRET`
+    /// or UserDefaults keys `MailLite.ZohoOAuth.ClientID` / `MailLite.ZohoOAuth.ClientSecret`.
+    static let defaultClientID = ""
+    static let defaultClientSecret = ""
+
+    private static let defaultsClientIDKey = "MailLite.ZohoOAuth.ClientID"
+    private static let defaultsClientSecretKey = "MailLite.ZohoOAuth.ClientSecret"
+
+    static var clientID: String {
+        if let env = ProcessInfo.processInfo.environment["MAIL_LITE_ZOHO_CLIENT_ID"]?.trimmingCharacters(in: .whitespacesAndNewlines), !env.isEmpty {
+            return env
+        }
+        if let saved = UserDefaults.standard.string(forKey: defaultsClientIDKey)?.trimmingCharacters(in: .whitespacesAndNewlines), !saved.isEmpty {
+            return saved
+        }
+        return defaultClientID.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static var clientSecret: String {
+        if let env = ProcessInfo.processInfo.environment["MAIL_LITE_ZOHO_CLIENT_SECRET"]?.trimmingCharacters(in: .whitespacesAndNewlines), !env.isEmpty {
+            return env
+        }
+        if let saved = UserDefaults.standard.string(forKey: defaultsClientSecretKey)?.trimmingCharacters(in: .whitespacesAndNewlines), !saved.isEmpty {
+            return saved
+        }
+        return defaultClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static var isConfigured: Bool {
+        !clientID.isEmpty && !clientSecret.isEmpty
+    }
+
+    static func saveOverride(clientID: String, clientSecret: String) {
+        let cid = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let csec = clientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cid.isEmpty {
+            UserDefaults.standard.removeObject(forKey: defaultsClientIDKey)
+        } else {
+            UserDefaults.standard.set(cid, forKey: defaultsClientIDKey)
+        }
+        if csec.isEmpty {
+            UserDefaults.standard.removeObject(forKey: defaultsClientSecretKey)
+        } else {
+            UserDefaults.standard.set(csec, forKey: defaultsClientSecretKey)
+        }
     }
 }
 
-// MARK: - OAuth Credential Registry
-// Add/remove accounts here to switch between WebKit session (old) and OAuth REST API (new).
-// To disable OAuth for an account, comment out its entry — it will fall back to WebKit session.
+// MARK: - OAuth Credential Model
 
-struct ZohoOAuthCredential: Sendable {
+struct ZohoOAuthCredential: Codable, Equatable, Sendable {
     let clientID: String
     let clientSecret: String
     let refreshToken: String
-    let accountID: String   // Zoho numeric account ID (from API Console)
+    let accountID: String   // Zoho numeric account ID
     let email: String       // primary email address of the account
-    let region: String      // e.g. "zoho.com", "zoho.eu", "zoho.com.cn"
+    let region: String      // domain, e.g. "zoho.com", "zoho.eu", "zoho.com.cn"
 
     var tokenURL: URL? { URL(string: "https://accounts.\(region)/oauth/v2/token") }
+    var accountsURL: URL? { URL(string: "https://mail.\(region)/api/accounts") }
     var apiBase: URL? { URL(string: "https://mail.\(region)/api/accounts/\(accountID)/") }
+    var mailOrigin: URL? { URL(string: "https://mail.\(region)") }
+
+    /// Maps domain (e.g. "zoho.com.cn") to `Region.id` (e.g. "china").
+    var regionID: String {
+        Region.all.first { $0.domain.caseInsensitiveCompare(region) == .orderedSame }?.id ?? "global"
+    }
+
+    static func find(email: String?) -> ZohoOAuthCredential? {
+        ZohoOAuthStore.shared.find(email: email)
+    }
 }
 
-// ─── Accounts using official OAuth REST API ────────────────────────────────
-let zohoOAuthAccounts: [ZohoOAuthCredential] = [
+// MARK: - Keychain-backed OAuth Credential Store
 
-    // sales@recyclemachine.net — switched to OAuth REST API (zoho.com)
-    ZohoOAuthCredential(
-        clientID:     "1000.IRDBNVI2DZW00HEKC14NSLZW7WSISA",
-        clientSecret: "40cbd595658375248209ca8b4c8bbbb80cad537893",
-        refreshToken: "1000.a322c9e0a52b0bb77cb5bfdd27a14b8e.f357692593e7b86d33c5ea43473ae64f",
-        accountID:    "7394075000000008002",
-        email:        "sales@recyclemachine.net",
-        region:       "zoho.com"
-    ),
+/// Stores one macOS Keychain record per Zoho OAuth account (JSON-encoded `ZohoOAuthCredential`)
+/// with a thread-safe in-memory cache so synchronous lookups (`ZohoOAuthCredential.find`) are fast.
+final class ZohoOAuthStore: @unchecked Sendable {
+    static let shared = ZohoOAuthStore()
+    static let defaultService = "local.mail-lite.native.zoho-oauth"
 
-    // info@energycle.com — switched to OAuth REST API (zoho.com)
-    ZohoOAuthCredential(
-        clientID:     "1000.1AYIYXT2P6RZ81K0NRAV6DB407SOYD",
-        clientSecret: "0ce3f94afe60c605772be998bb19c7b269f5e73117",
-        refreshToken: "1000.724d0dd02c7c0ee167b501ece9ae3aea.5c4765829a391cb5976123896606fad6",
-        accountID:    "1650226000000008002",
-        email:        "info@energycle.com",
-        region:       "zoho.com"
-    ),
+    private let service: String
+    private let useKeychain: Bool
+    private let lock = NSLock()
+    private var cache: [String: ZohoOAuthCredential] = [:]
+    private var loaded = false
 
-    // cavon@energycle.com — switched to OAuth REST API (zoho.com)
-    ZohoOAuthCredential(
-        clientID:     "1000.7GMEZG6LQJ679T3JEARNMSSNELVGYF",
-        clientSecret: "06133f65d4ffb42172b25a530bcebbeb9a66b0caa9",
-        refreshToken: "1000.2f42d51948d05802d27e25ae8e5e12bb.faa58f3b46f50afe1f2bb37429713095",
-        accountID:    "3430212000000008002",
-        email:        "cavon@energycle.com",
-        region:       "zoho.com"
-    ),
+    init(service: String = ZohoOAuthStore.defaultService, useKeychain: Bool = true) {
+        self.service = service
+        self.useKeychain = useKeychain
+    }
 
-    // info@damao-tech.com — switched to OAuth REST API (zoho.com)
-    ZohoOAuthCredential(
-        clientID:     "1000.MWNCWZXJG000O3VGDQBLCYUG9Y0ZXF",
-        clientSecret: "bbe05410c2d6f7ec95247be6f1aa4ce28413e1d1e1",
-        refreshToken: "1000.5f67bc3b6752ad4c3ea65627cbc79675.8f046274e8b0d1f9e9d79add636f9f1d",
-        accountID:    "5833342000000008002",
-        email:        "info@damao-tech.com",
-        region:       "zoho.com"
-    ),
+    func find(email: String?) -> ZohoOAuthCredential? {
+        guard let raw = email?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        let key = raw.lowercased()
+        lock.lock()
+        ensureLoadedLocked()
+        let cached = cache[key]
+        lock.unlock()
+        if let cached { return cached }
+        guard useKeychain else { return nil }
+        // Fallback single-item lookup in case a record was added externally after launch.
+        if let fetched = readKeychainItem(account: key) {
+            lock.lock()
+            cache[key] = fetched
+            lock.unlock()
+            return fetched
+        }
+        return nil
+    }
 
-    // sales@rumtoo.com — switched to OAuth REST API (zoho.com)
-    ZohoOAuthCredential(
-        clientID:     "1000.PMGAE3749FFRZWCTAZG8J43NFGPGJF",
-        clientSecret: "d363185bbcb6aae753979f7cb851620d48212b2bda",
-        refreshToken: "1000.90a140c9ee9ebfc27b644918b778d53b.95e98d396094d4a0ad7d5e0fe786c79d",
-        accountID:    "6003523000000008002",
-        email:        "sales@rumtoo.com",
-        region:       "zoho.com"
-    ),
+    func all() -> [ZohoOAuthCredential] {
+        lock.lock()
+        ensureLoadedLocked()
+        let values = Array(cache.values).sorted { $0.email.lowercased() < $1.email.lowercased() }
+        lock.unlock()
+        return values
+    }
 
-    // info@asgrecycle.com — switched to OAuth REST API (zoho.com)
-    ZohoOAuthCredential(
-        clientID:     "1000.R6XQM4F6XB83YA59UHNINLDLTISDTB",
-        clientSecret: "ddb3980531e272d8d653cc96468a6a61d694869339",
-        refreshToken: "1000.b32219b3bc7e306a12bf0c58516f143f.a413b6eec37327ab1559f1a9c5aae98c",
-        accountID:    "161958000000008002",
-        email:        "info@asgrecycle.com",
-        region:       "zoho.com"
-    ),
+    @discardableResult
+    func save(_ credential: ZohoOAuthCredential) throws -> ZohoOAuthCredential {
+        let normalizedEmail = credential.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalizedEmail.isEmpty, !credential.refreshToken.isEmpty,
+              !credential.clientID.isEmpty, !credential.clientSecret.isEmpty,
+              Trust.numericID(credential.accountID) != nil else {
+            throw MailFailure.auth
+        }
+        let clean = ZohoOAuthCredential(
+            clientID: credential.clientID.trimmingCharacters(in: .whitespacesAndNewlines),
+            clientSecret: credential.clientSecret.trimmingCharacters(in: .whitespacesAndNewlines),
+            refreshToken: credential.refreshToken.trimmingCharacters(in: .whitespacesAndNewlines),
+            accountID: credential.accountID,
+            email: normalizedEmail,
+            region: credential.region.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        )
+        if useKeychain {
+            let data = try JSONEncoder().encode(clean)
+            guard LocalSecretStore.shared.save(data, service: service, account: normalizedEmail) else {
+                throw MailFailure.auth
+            }
+        }
+        lock.lock()
+        ensureLoadedLocked()
+        cache[normalizedEmail] = clean
+        lock.unlock()
+        return clean
+    }
 
-    // ── Add more OAuth accounts below ──────────────────────────────────────
-    // ZohoOAuthCredential(clientID: "...", clientSecret: "...", refreshToken: "...",
-    //                     accountID: "...", email: "...", region: "zoho.com"),
+    @discardableResult
+    func delete(email: String) -> Bool {
+        let key = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty else { return false }
+        var removed = true
+        if useKeychain {
+            removed = LocalSecretStore.shared.delete(service: service, account: key)
+        }
+        lock.lock()
+        cache.removeValue(forKey: key)
+        lock.unlock()
+        return removed
+    }
 
-]
+    func reloadFromKeychain() {
+        lock.lock()
+        loaded = false
+        cache.removeAll()
+        ensureLoadedLocked()
+        lock.unlock()
+    }
+
+    private func ensureLoadedLocked() {
+        guard !loaded else { return }
+        loaded = true
+        guard useKeychain else { return }
+        let rows = LocalSecretStore.shared.loadAll(service: service)
+        let decoder = JSONDecoder()
+        for (_, data) in rows {
+            guard let cred = try? decoder.decode(ZohoOAuthCredential.self, from: data),
+                  !cred.email.isEmpty, !cred.refreshToken.isEmpty else { continue }
+            cache[cred.email.lowercased()] = cred
+        }
+    }
+
+    private func readKeychainItem(account: String) -> ZohoOAuthCredential? {
+        guard let data = LocalSecretStore.shared.load(service: service, account: account),
+              let cred = try? JSONDecoder().decode(ZohoOAuthCredential.self, from: data),
+              !cred.email.isEmpty, !cred.refreshToken.isEmpty else { return nil }
+        return cred
+    }
+}
 
 // MARK: - Token Manager
-/// Thread-safe actor that caches access tokens and refreshes them transparently.
+/// Thread-safe actor that caches access tokens (in memory + 0600 local file),
+/// coalesces concurrent token refreshes per account, and paces token requests
+/// so Zoho's `/oauth/v2/token` endpoint never triggers burst rate-limiting.
 actor ZohoOAuthManager {
     static let shared = ZohoOAuthManager()
-    private init() {}
 
-    // (email → (token, expiry))
+    private struct PersistedToken: Codable {
+        let token: String
+        let expiry: Date
+    }
+
     private var cache: [String: (token: String, expiry: Date)] = [:]
+    private var inFlight: [String: Task<String, Error>] = [:]
+    private var lastRefreshStartedAt: Date = .distantPast
+    private let cacheFileURL: URL
 
-    /// Returns a valid access token, refreshing if necessary.
+    private init() {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Mail Lite/Native", isDirectory: true)
+        cacheFileURL = support.appendingPathComponent("oauth-tokens.json")
+        if let data = try? Data(contentsOf: cacheFileURL),
+           let saved = try? JSONDecoder().decode([String: PersistedToken].self, from: data) {
+            let now = Date()
+            for (key, entry) in saved where entry.expiry > now.addingTimeInterval(60) && !entry.token.isEmpty {
+                cache[key.lowercased()] = (entry.token, entry.expiry)
+            }
+        }
+    }
+
+    private func persistCache() {
+        let now = Date()
+        var serializable: [String: PersistedToken] = [:]
+        for (key, entry) in cache where entry.expiry > now.addingTimeInterval(60) {
+            serializable[key] = PersistedToken(token: entry.token, expiry: entry.expiry)
+        }
+        let dir = cacheFileURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        if let data = try? JSONEncoder().encode(serializable) {
+            try? data.write(to: cacheFileURL, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: cacheFileURL.path)
+        }
+    }
+
+    /// Seeds the cache with an access token obtained during interactive OAuth login.
+    func primeToken(_ token: String, for email: String, expiresIn: TimeInterval = 3400) {
+        let key = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty, !token.isEmpty else { return }
+        let safeTTL = max(120, min(expiresIn - 120, 3500))
+        cache[key] = (token, Date().addingTimeInterval(safeTTL))
+        persistCache()
+    }
+
+    /// Returns a valid access token, coalescing concurrent callers for the same account.
     func accessToken(for credential: ZohoOAuthCredential) async throws -> String {
-        // Return cached token if it still has > 60 s left
-        if let cached = cache[credential.email], cached.expiry > Date().addingTimeInterval(60) {
+        let key = credential.email.lowercased()
+        if let cached = cache[key], cached.expiry > Date().addingTimeInterval(60) {
             return cached.token
         }
-        let token = try await refresh(credential)
-        // Zoho access tokens live 3600 s; cache for 3500 s to be safe
-        cache[credential.email] = (token, Date().addingTimeInterval(3500))
+        if let existing = inFlight[key] {
+            return try await existing.value
+        }
+        let task = Task<String, Error> {
+            try await self.performPacedRefresh(credential)
+        }
+        inFlight[key] = task
+        defer { inFlight.removeValue(forKey: key) }
+        let token = try await task.value
+        cache[key] = (token, Date().addingTimeInterval(3400))
+        persistCache()
         return token
     }
 
-    /// Invalidate cached token (e.g. after a 401 response).
-    func invalidate(_ email: String) { cache.removeValue(forKey: email) }
+    /// Invalidate cached token (when token is expired/revoked or account is removed).
+    func invalidate(_ email: String) {
+        let key = email.lowercased()
+        cache.removeValue(forKey: key)
+        inFlight[key]?.cancel()
+        inFlight.removeValue(forKey: key)
+        persistCache()
+    }
 
     // MARK: Private
 
+    private func performPacedRefresh(_ credential: ZohoOAuthCredential) async throws -> String {
+        // Space cold token refreshes across multiple accounts by ~250ms so Zoho's
+        // IP-level token endpoint rate limiter does not reject burst startup requests.
+        let now = Date()
+        let nextAllowed = lastRefreshStartedAt.addingTimeInterval(0.25)
+        if nextAllowed > now {
+            let waitNs = UInt64(nextAllowed.timeIntervalSince(now) * 1_000_000_000)
+            lastRefreshStartedAt = nextAllowed
+            try await Task.sleep(nanoseconds: waitNs)
+        } else {
+            lastRefreshStartedAt = now
+        }
+
+        do {
+            return try await refresh(credential)
+        } catch MailFailure.rate {
+            // Back off briefly and retry once on transient token endpoint rate limit.
+            try await Task.sleep(nanoseconds: 1_500_000_000)
+            return try await refresh(credential)
+        }
+    }
+
     private func refresh(_ credential: ZohoOAuthCredential) async throws -> String {
-        let refreshToken = try ZohoOAuthKeychain.refreshToken(for: credential.email) ?? credential.refreshToken
-        guard let tokenURL = credential.tokenURL else { throw MailFailure.auth }
+        let active = ZohoOAuthStore.shared.find(email: credential.email) ?? credential
+        guard !active.refreshToken.isEmpty, let tokenURL = active.tokenURL else { throw MailFailure.auth }
         var req = URLRequest(url: tokenURL)
         req.httpMethod = "POST"
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         var form = URLComponents()
         form.queryItems = [
             URLQueryItem(name: "grant_type", value: "refresh_token"),
-            URLQueryItem(name: "client_id", value: credential.clientID),
-            URLQueryItem(name: "client_secret", value: credential.clientSecret),
-            URLQueryItem(name: "refresh_token", value: refreshToken)
+            URLQueryItem(name: "client_id", value: active.clientID),
+            URLQueryItem(name: "client_secret", value: active.clientSecret),
+            URLQueryItem(name: "refresh_token", value: active.refreshToken)
         ]
         guard let body = form.percentEncodedQuery else { throw MailFailure.auth }
         req.httpBody = body.data(using: .utf8)
         req.timeoutInterval = 15
 
         let (data, resp) = try await URLSession.shared.data(for: req)
-        guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+        let statusCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        let bodyText = String(data: data, encoding: .utf8)?.lowercased() ?? ""
+
+        if statusCode == 429 || bodyText.contains("too many requests") || bodyText.contains("try again after some time") {
+            throw MailFailure.rate
+        }
+        if statusCode >= 500 {
+            throw MailFailure.network
+        }
+        guard statusCode == 200 else {
             throw MailFailure.auth
         }
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let token = json["access_token"] as? String else {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw MailFailure.response
+        }
+        if let errStr = (json["error"] as? String)?.lowercased() {
+            let desc = (json["error_description"] as? String)?.lowercased() ?? ""
+            if desc.contains("too many requests") || errStr.contains("rate") {
+                throw MailFailure.rate
+            }
+            if errStr.contains("invalid_client") || errStr.contains("invalid_code") || errStr.contains("invalid_grant") {
+                throw MailFailure.auth
+            }
+            throw MailFailure.rate
+        }
+        guard let token = json["access_token"] as? String, !token.isEmpty else {
             throw MailFailure.response
         }
         return token
     }
+
+    fileprivate func classifyHTTPError(statusCode: Int, data: Data, email: String) -> MailFailure {
+        let text = String(data: data, encoding: .utf8)?.uppercased() ?? ""
+        if statusCode == 429 || text.contains("TOO MANY REQUESTS") || text.contains("RATE_LIMIT") {
+            return .rate
+        }
+        if text.contains("INVALID_OAUTHSCOPE") {
+            // Token is valid; the endpoint simply requires a scope not granted to this token.
+            // Never invalidate the cached token on a scope mismatch!
+            return .rejected
+        }
+        if statusCode == 401 {
+            invalidate(email)
+            return .auth
+        }
+        if statusCode >= 500 {
+            return .network
+        }
+        return .response
+    }
 }
 
-// MARK: - Native HTTP list request
+// MARK: - Native HTTP requests
 extension ZohoOAuthManager {
-    /// Calls the Zoho REST API with a Bearer token instead of WebKit cookies.
-    /// Mirrors the contract of MailboxAPI.listRequest — returns the inner `data` array.
-    func listRequest(path: String, query: [String: String],
-                     credential: ZohoOAuthCredential) async throws -> [[String: Any]] {
-        let token = try await accessToken(for: credential)
+    private func authorizedSend(url: URL, method: String = "GET", accept: String = "application/json",
+                                contentType: String? = nil, body: Data? = nil, timeout: TimeInterval = 20,
+                                detailedErrors: Bool = false,
+                                credential: ZohoOAuthCredential) async throws -> (Data, HTTPURLResponse) {
+        for attempt in 0..<2 {
+            let token = try await accessToken(for: credential)
+            var req = URLRequest(url: url)
+            req.httpMethod = method
+            req.setValue("Zoho-oauthtoken \(token)", forHTTPHeaderField: "Authorization")
+            req.setValue(accept, forHTTPHeaderField: "Accept")
+            if let contentType { req.setValue(contentType, forHTTPHeaderField: "Content-Type") }
+            req.httpBody = body
+            req.timeoutInterval = timeout
 
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse else { throw MailFailure.response }
+            if (200..<300).contains(http.statusCode) {
+                return (data, http)
+            }
+            let failure = classifyHTTPError(statusCode: http.statusCode, data: data, email: credential.email)
+            if failure == .auth, attempt == 0 {
+                // Cached token was revoked/expired early on server; classifyHTTPError already invalidated it.
+                continue
+            }
+            if detailedErrors, failure != .auth, failure != .rate, failure != .network {
+                let parsed = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+                throw MailServerRejection(http: http.statusCode, body: parsed)
+            }
+            throw failure
+        }
+        throw MailFailure.auth
+    }
+
+    private func buildURL(path: String, query: [String: String], credential: ZohoOAuthCredential) throws -> URL {
         guard let apiBase = credential.apiBase,
               var comps = URLComponents(url: apiBase.appendingPathComponent(path),
                                         resolvingAgainstBaseURL: false) else { throw MailFailure.response }
-        comps.queryItems = query.sorted { $0.key < $1.key }
-                                .map { URLQueryItem(name: $0.key, value: $0.value) }
-        guard let url = comps.url else { throw MailFailure.response }
-
-        var req = URLRequest(url: url)
-        req.setValue("Zoho-oauthtoken \(token)", forHTTPHeaderField: "Authorization")
-        req.setValue("application/json",          forHTTPHeaderField: "Accept")
-        req.timeoutInterval = 20
-
-        let (data, resp) = try await URLSession.shared.data(for: req)
-
-        // On 401, invalidate cached token so next call forces a refresh
-        if let http = resp as? HTTPURLResponse, http.statusCode == 401 {
-            invalidate(credential.email)
-            throw MailFailure.auth
+        if !query.isEmpty {
+            comps.queryItems = query.sorted { $0.key < $1.key }
+                .map { URLQueryItem(name: $0.key, value: $0.value) }
         }
-        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+        guard let url = comps.url else { throw MailFailure.response }
+        return url
+    }
+
+    /// Calls GET /api/accounts with a raw access token (used during interactive OAuth login discovery).
+    func accountsRequest(region: String, accessToken: String) async throws -> [[String: Any]] {
+        guard let url = URL(string: "https://mail.\(region)/api/accounts") else { throw MailFailure.response }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue("Zoho-oauthtoken \(accessToken)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.timeoutInterval = 20
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        guard let http = resp as? HTTPURLResponse else { throw MailFailure.response }
+        guard (200..<300).contains(http.statusCode) else {
+            if http.statusCode == 401 { throw MailFailure.auth }
+            if http.statusCode == 429 { throw MailFailure.rate }
+            if http.statusCode >= 500 { throw MailFailure.network }
             throw MailFailure.response
         }
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw MailFailure.response
+        }
+        if let arr = json["data"] as? [[String: Any]] { return arr }
+        if let obj = json["data"] as? [String: Any] { return [obj] }
+        return []
+    }
+
+    /// Calls GET /api/accounts using an existing OAuth credential.
+    func discoverAccounts(credential: ZohoOAuthCredential) async throws -> [[String: Any]] {
+        guard let url = credential.accountsURL else { throw MailFailure.response }
+        let (data, _) = try await authorizedSend(url: url, credential: credential)
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw MailFailure.response
+        }
+        if let arr = json["data"] as? [[String: Any]] { return arr }
+        if let obj = json["data"] as? [String: Any] { return [obj] }
+        return []
+    }
+
+    /// Calls the Zoho REST API with a Bearer token instead of WebKit cookies.
+    /// Mirrors the contract of MailboxAPI.listRequest — returns the inner `data` array.
+    func listRequest(path: String, query: [String: String] = [:],
+                     credential: ZohoOAuthCredential) async throws -> [[String: Any]] {
+        let url = try buildURL(path: path, query: query, credential: credential)
+        let (data, _) = try await authorizedSend(url: url, credential: credential)
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw MailFailure.response
         }
@@ -197,31 +489,8 @@ extension ZohoOAuthManager {
     /// Calls the Zoho REST API with a Bearer token and returns an object dictionary (from `data` or root).
     func objectRequest(path: String, query: [String: String] = [:],
                        credential: ZohoOAuthCredential) async throws -> [String: Any] {
-        let token = try await accessToken(for: credential)
-
-        guard let apiBase = credential.apiBase,
-              var comps = URLComponents(url: apiBase.appendingPathComponent(path),
-                                        resolvingAgainstBaseURL: false) else { throw MailFailure.response }
-        if !query.isEmpty {
-            comps.queryItems = query.sorted { $0.key < $1.key }
-                                    .map { URLQueryItem(name: $0.key, value: $0.value) }
-        }
-        guard let url = comps.url else { throw MailFailure.response }
-
-        var req = URLRequest(url: url)
-        req.setValue("Zoho-oauthtoken \(token)", forHTTPHeaderField: "Authorization")
-        req.setValue("application/json",          forHTTPHeaderField: "Accept")
-        req.timeoutInterval = 20
-
-        let (data, resp) = try await URLSession.shared.data(for: req)
-
-        if let http = resp as? HTTPURLResponse, http.statusCode == 401 {
-            invalidate(credential.email)
-            throw MailFailure.auth
-        }
-        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw MailFailure.response
-        }
+        let url = try buildURL(path: path, query: query, credential: credential)
+        let (data, _) = try await authorizedSend(url: url, credential: credential)
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw MailFailure.response
         }
@@ -229,26 +498,180 @@ extension ZohoOAuthManager {
         return json
     }
 
-    /// Calls PUT /updatemessage with a Bearer token to update message state (trash, spam, read, unread, flag, move, etc.).
-    func updateMessage(payload: [String: Any], credential: ZohoOAuthCredential) async throws {
-        let token = try await accessToken(for: credential)
-        guard let apiBase = credential.apiBase else { throw MailFailure.response }
-        let url = apiBase.appendingPathComponent("updatemessage")
-        var req = URLRequest(url: url)
-        req.httpMethod = "PUT"
-        req.setValue("Zoho-oauthtoken \(token)", forHTTPHeaderField: "Authorization")
-        req.setValue("application/json",          forHTTPHeaderField: "Content-Type")
-        req.setValue("application/json",          forHTTPHeaderField: "Accept")
-        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
-        req.timeoutInterval = 20
-
-        let (_, resp) = try await URLSession.shared.data(for: req)
-        if let http = resp as? HTTPURLResponse, http.statusCode == 401 {
-            invalidate(credential.email)
-            throw MailFailure.auth
-        }
-        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+    /// Sends a JSON POST request via Zoho OAuth REST API and returns the unwrapped `data` value.
+    @discardableResult
+    func postJSON(path: String, query: [String: String] = [:], body: [String: Any],
+                  timeout: TimeInterval = 30, detailedErrors: Bool = false,
+                  credential: ZohoOAuthCredential) async throws -> Any {
+        let url = try buildURL(path: path, query: query, credential: credential)
+        let encoded = try JSONSerialization.data(withJSONObject: body)
+        let (data, http) = try await authorizedSend(
+            url: url,
+            method: "POST",
+            contentType: "application/json",
+            body: encoded,
+            timeout: timeout,
+            detailedErrors: detailedErrors,
+            credential: credential
+        )
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            if detailedErrors { throw MailServerRejection(http: http.statusCode, body: [:]) }
             throw MailFailure.response
         }
+        if let status = json["status"] as? [String: Any], let code = status["code"] as? Int, code != 200 {
+            if detailedErrors { throw MailServerRejection(http: http.statusCode, body: json) }
+            throw MailFailure.rejected
+        }
+        return json["data"] ?? json
+    }
+
+    /// Sends a JSON PUT request via Zoho OAuth REST API and returns the unwrapped `data` value.
+    @discardableResult
+    func putJSON(path: String, query: [String: String] = [:], body: [String: Any],
+                 credential: ZohoOAuthCredential) async throws -> Any {
+        let url = try buildURL(path: path, query: query, credential: credential)
+        let encoded = try JSONSerialization.data(withJSONObject: body)
+        let (data, _) = try await authorizedSend(
+            url: url,
+            method: "PUT",
+            contentType: "application/json",
+            body: encoded,
+            credential: credential
+        )
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return [String: Any]()
+        }
+        if let status = json["status"] as? [String: Any], let code = status["code"] as? Int, code != 200 {
+            throw MailFailure.rejected
+        }
+        return json["data"] ?? json
+    }
+
+    /// Sends a DELETE request via Zoho OAuth REST API.
+    func deleteRequest(path: String, query: [String: String] = [:],
+                       credential: ZohoOAuthCredential) async throws {
+        let url = try buildURL(path: path, query: query, credential: credential)
+        let (data, _) = try await authorizedSend(url: url, method: "DELETE", credential: credential)
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let status = json["status"] as? [String: Any],
+           let code = status["code"] as? Int, code != 200 {
+            throw MailFailure.rejected
+        }
+    }
+
+    /// Downloads raw binary attachment/inline image bytes via Zoho OAuth REST API.
+    func dataRequest(path: String, query: [String: String] = [:],
+                     maxBytes: Int = 25 * 1024 * 1024,
+                     credential: ZohoOAuthCredential) async throws -> Data {
+        let url = try buildURL(path: path, query: query, credential: credential)
+        let (data, http) = try await authorizedSend(
+            url: url,
+            accept: "application/octet-stream",
+            timeout: 30,
+            credential: credential
+        )
+        if http.expectedContentLength > 0, http.expectedContentLength > Int64(maxBytes) {
+            throw MailFailure.response
+        }
+        guard data.count <= maxBytes else { throw MailFailure.response }
+        return data
+    }
+
+    /// Calls PUT /updatemessage with a Bearer token to update message state (trash, spam, read, unread, flag, move, etc.).
+    func updateMessage(payload: [String: Any], credential: ZohoOAuthCredential) async throws {
+        _ = try await putJSON(path: "updatemessage", body: payload, credential: credential)
+    }
+
+    /// Uploads an attachment or inline image using Zoho Mail's OAuth multipart upload endpoint:
+    /// `POST /api/accounts/{id}/messages/attachments?uploadType=multipart&isInline={true|false}`
+    func uploadAttachment(data: Data, fileName: String, isInline: Bool,
+                          credential: ZohoOAuthCredential) async throws -> [String: String] {
+        let maxBytes = isInline ? MailBodyPolicy.maximumImageBytes : 25 * 1024 * 1024
+        guard data.count <= maxBytes else {
+            throw isInline ? MailInlineImageSend.Failure.malformedImage : MailFailure.response
+        }
+        if isInline, MailRasterImage.mimeType(for: data) == nil {
+            throw MailInlineImageSend.Failure.malformedImage
+        }
+        let cleanName = (fileName as NSString).lastPathComponent
+        let boundary = "MailLite-\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+        let mime = isInline ? (MailRasterImage.mimeType(for: data) ?? "application/octet-stream") : "application/octet-stream"
+        let body = Self.multipartBody(data: data, fileName: cleanName, mimeType: mime, boundary: boundary)
+        let url = try buildURL(
+            path: "messages/attachments",
+            query: ["uploadType": "multipart", "isInline": isInline ? "true" : "false"],
+            credential: credential
+        )
+        let (respData, http) = try await authorizedSend(
+            url: url,
+            method: "POST",
+            contentType: "multipart/form-data; boundary=\(boundary)",
+            body: body,
+            timeout: 60,
+            detailedErrors: true,
+            credential: credential
+        )
+        guard let json = try? JSONSerialization.jsonObject(with: respData) as? [String: Any] else {
+            throw MailServerRejection(http: http.statusCode, body: [:])
+        }
+        if let status = json["status"] as? [String: Any], let code = status["code"] as? Int, code != 200 {
+            throw MailServerRejection(http: http.statusCode, body: json)
+        }
+        let rawData = json["data"] ?? json
+        let row: [String: Any]?
+        if let dict = rawData as? [String: Any] {
+            row = dict
+        } else if let arr = rawData as? [[String: Any]], let first = arr.first {
+            row = first
+        } else {
+            row = nil
+        }
+        guard let result = row,
+              let storeName = result["storeName"] as? String,
+              let path = result["attachmentPath"] as? String,
+              let file = result["attachmentName"] as? String else {
+            throw MailAPI.uploadShapeFailure(rawData, inline: isInline, requestBytes: data.count)
+        }
+        if isInline {
+            guard let imageURL = result["url"] as? String else {
+                throw MailAPI.uploadShapeFailure(rawData, inline: true, requestBytes: data.count)
+            }
+            return ["storeName": storeName, "attachmentPath": path, "attachmentName": file, "url": imageURL]
+        }
+        return ["storeName": storeName, "attachmentPath": path, "attachmentName": file]
+    }
+
+    nonisolated static func multipartBody(data: Data, fileName: String, mimeType: String, boundary: String) -> Data {
+        let safeName = fileName
+            .replacingOccurrences(of: "\"", with: "_")
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+        var body = Data()
+        body.append(Data("--\(boundary)\r\n".utf8))
+        body.append(Data("Content-Disposition: form-data; name=\"attach\"; filename=\"\(safeName)\"\r\n".utf8))
+        body.append(Data("Content-Type: \(mimeType)\r\n\r\n".utf8))
+        body.append(data)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+        return body
+    }
+
+    /// Sends a new email (`POST /messages`) or replies/forwards (`POST /messages/{replyMessageID}`) via OAuth REST API.
+    func sendMessage(body: [String: Any], replyMessageID: String? = nil,
+                     credential: ZohoOAuthCredential) async throws -> String {
+        let path: String
+        if let replyMessageID {
+            guard Trust.numericID(replyMessageID) != nil else { throw MailFailure.response }
+            path = "messages/\(replyMessageID)"
+        } else {
+            path = "messages"
+        }
+        let result = try await postJSON(
+            path: path,
+            body: body,
+            timeout: 45,
+            detailedErrors: true,
+            credential: credential
+        )
+        return try MailAPI.sentMessageID(result)
     }
 }

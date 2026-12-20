@@ -4,6 +4,7 @@ import UserNotifications
 /// macOS notifications and Dock badge. Nothing is scheduled while the user has
 /// notifications disabled, and no message body ever leaves the process.
 @MainActor final class Notifier {
+    nonisolated static let messageKeyUserInfoKey = "mailLiteMessageKey"
     private var available: Bool { Bundle.main.bundleIdentifier != nil }
     private var authorized = false
 
@@ -43,6 +44,7 @@ import UserNotifications
                 content.title = message.sender.isEmpty ? (names[message.accountID] ?? "新邮件") : message.sender
                 content.subtitle = message.subject
                 content.body = message.preview.isEmpty ? (names[message.accountID] ?? "") : message.preview
+                content.userInfo = [Self.messageKeyUserInfoKey: message.key]
                 if sound { content.sound = .default }
                 let request = UNNotificationRequest(identifier: "mail-\(message.key)", content: content, trigger: nil)
                 try? await center.add(request)
@@ -51,8 +53,7 @@ import UserNotifications
                 let content = UNMutableNotificationContent()
                 content.title = "还有 \(items.count - 3) 封新邮件"
                 content.body = "打开 Mail Lite 查看所有收件箱"
-                let request = UNNotificationRequest(identifier: "mail-more-\(UUID().uuidString)", content: content, trigger: nil)
-                try? await center.add(request)
+                try? await center.add(UNNotificationRequest(identifier: "mail-more-\(UUID().uuidString)", content: content, trigger: nil))
             }
         }
     }
@@ -71,5 +72,6 @@ import UserNotifications
     func setBadge(_ count: Int, enabled: Bool) {
         guard let app = NSApp else { return }
         app.dockTile.badgeLabel = enabled && count > 0 ? (count > 999 ? "999+" : "\(count)") : nil
+        app.dockTile.display()
     }
 }

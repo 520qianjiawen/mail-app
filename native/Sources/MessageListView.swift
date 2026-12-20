@@ -166,7 +166,10 @@ struct MessageListView: View {
                 VStack(spacing: 10) {
                     ProgressView().controlSize(.small)
                     Text("正在同步邮件…").font(.system(size: 12)).foregroundStyle(Palette.secondaryText)
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    Spacer()
+                }
+                .padding(.top, 72)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 VStack(spacing: 14) {
                     EmptyState(symbol: emptySymbol, title: emptyTitle, message: emptyMessage)
@@ -222,7 +225,7 @@ struct MessageListView: View {
                            }
                        }
                    })
-            .onTapGesture { select(message) }
+            .onTapGesture { select(message, wholeConversation: !isExpanded) }
             .contextMenu { menu(for: message) }
             .padding(.horizontal, 6)
 
@@ -234,9 +237,10 @@ struct MessageListView: View {
                         message: member,
                         selected: state.selectedKeys.contains(member.key) || (state.activeKey == member.key),
                         onSelect: {
-                            select(member)
+                            select(member, wholeConversation: false, preferLatest: false)
                         }
                     )
+                    .contextMenu { menu(for: member) }
                 }
             }
             .padding(.leading, 24)
@@ -247,22 +251,27 @@ struct MessageListView: View {
     }
 
     private var outboxList: some View {
-        Group {
-            if state.outbox.isEmpty {
-                EmptyState(symbol: "paperplane", title: "发件箱为空", message: "离线发送与定时发送的邮件会先进入这里。")
+        let items = state.outboxItems(accountID: state.scope.accountID)
+        return Group {
+            if items.isEmpty {
+                EmptyState(symbol: "paperplane", title: "发件箱为空", message: "离线发送、定时发送及发送失败的邮件会显示在这里。")
             } else {
                 ScrollView {
                     LazyVStack(spacing: 6) {
-                        ForEach(state.outbox) { item in
-                            OutboxRow(item: item, account: state.accounts.first { $0.id == item.accountID }, progress: state.uploadProgress[item.id]) {
-                                state.sendNow(item.id)
-                            } cancel: {
-                                state.cancelOutbox(item.id)
-                            } retry: {
-                                state.retryOutbox(item.id)
-                            } confirmSent: {
-                                state.confirmOutboxSent(item.id)
-                            }
+                        ForEach(items) { item in
+                            OutboxRow(
+                                item: item,
+                                account: state.accounts.first { $0.id == item.accountID },
+                                showAccount: state.scope.accountID == nil && state.accounts.count > 1,
+                                progress: state.uploadProgress[item.id],
+                                sendNow: { state.sendNow(item.id) },
+                                cancel: { state.cancelOutbox(item.id) },
+                                retry: { state.retryOutbox(item.id) },
+                                reloginAndRetry: (item.state == "failed" && (item.error ?? "").contains(MailFailure.auth.label))
+                                    ? { state.reloginAndRetryOutbox(item.id) }
+                                    : nil,
+                                confirmSent: { state.confirmOutboxSent(item.id) }
+                            )
                             .padding(.horizontal, 8)
                         }
                     }.padding(.vertical, 8)
@@ -348,18 +357,15 @@ struct MessageListView: View {
                             .padding(.horizontal, 18).padding(.top, 6).padding(.bottom, 2)
 
                             ForEach(drafts, id: \.id) { draft in
+                                let linkedOutbox = state.outbox.first { $0.draftID == draft.id || $0.id == draft.queuedItemID }
                                 DraftRow(draft: draft,
                                          account: state.accounts.first { $0.id == draft.accountID },
+                                         linkedOutbox: linkedOutbox,
                                          selected: state.selectedDraftIDs.contains(draft.id),
                                          compact: state.preferences.value.compactRows,
                                          previewLines: state.preferences.value.previewLines,
                                          onOpen: { state.editDraft(draft) },
-                                         onDelete: {
-                                             try? state.draftStore.remove(draft.id)
-                                             state.selectedDraftIDs.remove(draft.id)
-                                             state.draftsVersion += 1
-                                             state.status = "已删除草稿"
-                                         },
+                                         onDelete: { _ = state.deleteDraft(draft) },
                                          onSelect: {
                                              if state.selectedDraftIDs.contains(draft.id) {
                                                  state.selectedDraftIDs.remove(draft.id)
@@ -440,7 +446,7 @@ struct MessageListView: View {
 
     // MARK: Helpers
 
-    private func select(_ message: MailMessage) {
+    private func select(_ message: MailMessage, wholeConversation: Bool = false, preferLatest: Bool = true) {
         let flags = NSApp.currentEvent?.modifierFlags ?? []
         if flags.contains(.command) || flags.contains(.shift) {
             if state.selectedKeys.contains(message.key) { state.selectedKeys.remove(message.key) }
@@ -448,7 +454,11 @@ struct MessageListView: View {
             return
         }
         state.selectedKeys = [message.key]
-        state.open(message, preferLatest: true)
+        if wholeConversation {
+            state.openConversationFromList(message)
+        } else {
+            state.open(message, preferLatest: preferLatest)
+        }
     }
 
     private func labels(for message: MailMessage) -> [MailLabel] {
@@ -485,11 +495,11 @@ struct MessageListView: View {
         switch state.scope.kind {
         case .search: return "“\(state.scope.query)”"
         case .all, .sent: return state.loading ? "同步中…" : "\(state.accounts.count) 个账号"
-        case .folder, .label:
+        case .folder, .label, .outbox:
             if let accountID = state.scope.accountID, let account = state.accounts.first(where: { $0.id == accountID }) {
                 return account.name
             }
-            return ""
+            return state.scope.kind == .outbox ? "所有账号" : ""
         default: return state.loading ? "同步中…" : ""
         }
     }
@@ -552,11 +562,18 @@ struct MessageListView: View {
     @ViewBuilder private func menu(for message: MailMessage) -> some View {
         let current = state.messageStore[message.key] ?? message
         let reminded = state.messageReminderDate(current) != nil
+        let selectedTargets: [MailMessage] = {
+            if state.selectedKeys.count > 1 && state.selectedKeys.contains(current.key) {
+                let ordered = state.rows.filter { state.selectedKeys.contains($0.key) }
+                if !ordered.isEmpty { return ordered }
+            }
+            return [current]
+        }()
         ForEach(MailContextCommand.allCases) { command in
-            if command == .reply || command == .spam || command == .reminder { Divider() }
-            Button(command.title(pinned: current.pinned == true, reminded: reminded),
+            if command == .reply || command == .spam || command == .reminder || command == .export { Divider() }
+            Button(command.title(pinned: current.pinned == true, reminded: reminded, selectionCount: selectedTargets.count),
                    role: command == .delete ? .destructive : nil) {
-                runContextCommand(command, message: current)
+                runContextCommand(command, message: current, exportTargets: selectedTargets)
             }
             if command == .reminder && reminded {
                 Button("取消提醒") { state.cancelMessageReminder(current) }
@@ -564,7 +581,7 @@ struct MessageListView: View {
         }
     }
 
-    private func runContextCommand(_ command: MailContextCommand, message: MailMessage) {
+    private func runContextCommand(_ command: MailContextCommand, message: MailMessage, exportTargets: [MailMessage]) {
         switch command {
         case .sender: state.searchContextMessage(message, field: .sender)
         case .subject: state.searchContextMessage(message, field: .subject)
@@ -575,6 +592,7 @@ struct MessageListView: View {
         case .delete: state.perform(.trash, on: [message])
         case .reminder: state.presentMessageReminder(message)
         case .pin: state.togglePin(message)
+        case .export: state.exportMessages(exportTargets)
         }
     }
 
@@ -871,16 +889,20 @@ struct RowQuickActions: View {
 struct OutboxRow: View {
     let item: OutboxItem
     let account: MailAccount?
+    var showAccount: Bool = false
     let progress: MailUploadProgress?
     let sendNow: () -> Void
     let cancel: () -> Void
     let retry: () -> Void
+    var reloginAndRetry: (() -> Void)? = nil
     let confirmSent: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
-                Image(systemName: "clock").font(.system(size: 11)).foregroundStyle(Palette.amber)
+                Image(systemName: item.state == "failed" ? "exclamationmark.triangle.fill" : "clock")
+                    .font(.system(size: 11))
+                    .foregroundStyle(item.state == "failed" ? Palette.rose : Palette.amber)
                 Text(item.subject.isEmpty ? "（无主题）" : item.subject).font(.system(size: 12.5, weight: .medium)).lineLimit(1)
                 Spacer()
                 Text(stateLabel).font(.system(size: 9.5, weight: .semibold))
@@ -888,7 +910,16 @@ struct OutboxRow: View {
                     .padding(.horizontal, 6).padding(.vertical, 1.5)
                     .background(Capsule().fill(stateTint.opacity(0.12)))
             }
-            Text("至：\(item.to)").font(.system(size: 11)).foregroundStyle(Palette.secondaryText).lineLimit(1)
+            HStack(spacing: 6) {
+                Text("至：\(item.to)").font(.system(size: 11)).foregroundStyle(Palette.secondaryText).lineLimit(1)
+                if showAccount {
+                    Spacer(minLength: 4)
+                    Text(account?.name ?? item.from)
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(Palette.tertiaryText)
+                        .lineLimit(1)
+                }
+            }
             if let progress {
                 VStack(alignment: .leading, spacing: 5) {
                     ProgressView(value: progress.fraction).tint(Palette.accent)
@@ -902,7 +933,7 @@ struct OutboxRow: View {
                 Text(error).font(.system(size: 10)).foregroundStyle(Palette.rose)
                     .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             }
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 if let scheduled = item.scheduledAt, item.state == "queued" {
                     Text("计划 \(scheduled.mailRelative) \(timeString(scheduled))")
                         .font(.system(size: 10)).foregroundStyle(Palette.tertiaryText)
@@ -911,7 +942,12 @@ struct OutboxRow: View {
                 if item.state == "queued" {
                     Button("立即发送", action: sendNow).buttonStyle(.plain).font(.system(size: 10.5)).foregroundStyle(Palette.accent)
                 }
-                if item.state == "failed" || item.state == "uncertain" {
+                if let reloginAndRetry {
+                    Button("重新登录并重试", action: reloginAndRetry)
+                        .buttonStyle(.plain)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(Palette.accent)
+                } else if item.state == "failed" || item.state == "uncertain" {
                     Button("重试", action: retry).buttonStyle(.plain).font(.system(size: 10.5)).foregroundStyle(Palette.accent)
                 }
                 if item.state == "uncertain" {
@@ -954,6 +990,7 @@ struct OutboxRow: View {
 struct DraftRow: View {
     let draft: MailDraft
     let account: MailAccount?
+    var linkedOutbox: OutboxItem? = nil
     var selected = false
     var compact = false
     var previewLines = 1
@@ -962,6 +999,23 @@ struct DraftRow: View {
     var onSelect: (() -> Void)? = nil
 
     @State private var hovered = false
+
+    private var badgeLabel: String {
+        switch linkedOutbox?.state {
+        case "failed": return "发送失败"
+        case "queued": return "待发送"
+        case "sending": return "发送中"
+        case "uncertain": return "待核对"
+        default: return "草稿"
+        }
+    }
+
+    private var badgeTint: Color {
+        switch linkedOutbox?.state {
+        case "queued", "sending": return Palette.amber
+        default: return Palette.rose
+        }
+    }
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -977,11 +1031,11 @@ struct DraftRow: View {
             }
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 5) {
-                    Text("草稿")
+                    Text(badgeLabel)
                         .font(.system(size: 9.5, weight: .bold))
-                        .foregroundStyle(Palette.rose)
+                        .foregroundStyle(badgeTint)
                         .padding(.horizontal, 5).padding(.vertical, 1)
-                        .background(Capsule().fill(Palette.rose.opacity(0.12)))
+                        .background(Capsule().fill(badgeTint.opacity(0.12)))
 
                     Text(draft.to.isEmpty ? "未填写收件人" : "至：\(draft.to)")
                         .font(.system(size: 12.5, weight: .medium))
@@ -1008,7 +1062,12 @@ struct DraftRow: View {
                 }
 
                 let preview = draftPreviewText
-                if !preview.isEmpty && previewLines > 0 {
+                if let error = linkedOutbox?.error, linkedOutbox?.state == "failed" {
+                    Text(error)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Palette.rose)
+                        .lineLimit(1)
+                } else if !preview.isEmpty && previewLines > 0 {
                     Text(preview)
                         .font(.system(size: 11))
                         .foregroundStyle(Palette.secondaryText.opacity(0.75))

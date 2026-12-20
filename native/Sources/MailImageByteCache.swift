@@ -33,6 +33,12 @@ import Foundation
         }
     }
 
+    /// Stores already-fetched bytes (e.g. from IMAP MIME parsing) directly into the memory cache.
+    func insert(_ data: Data, for key: String) {
+        guard data.count <= Self.maximumEntryBytes else { return }
+        storage.setObject(data as NSData, forKey: key as NSString, cost: data.count)
+    }
+
     /// Account removal drops every cached byte; in-flight results are not stored.
     func removeAll() {
         epoch &+= 1

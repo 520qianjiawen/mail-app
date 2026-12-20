@@ -44,6 +44,11 @@ enum MailInlineImageReference {
         }
     }
 
+    static func isTrustedSessionImagePath(_ path: String) -> Bool {
+        let lower = path.lowercased()
+        return lower.hasPrefix("/zm/") || ["/mail/imagedisplay", "/mail/imagesignature", "/mail/imagesignatureforapi"].contains(lower)
+    }
+
     /// Trusted provider image endpoint that requires the account's own web session.
     /// Absolute/protocol-relative forms must already be trusted hosts; a root-relative
     /// path is resolved only against the current message origin. No cid: reference and
@@ -53,14 +58,16 @@ enum MailInlineImageReference {
         let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty, !value.lowercased().hasPrefix("cid:") else { return nil }
         if value.hasPrefix("/") && !value.hasPrefix("//") {
-            guard let origin, origin.scheme == "https", let host = origin.host, Trust.mail(origin) else { return nil }
-            return URL(string: "https://\(host)\(value)")
+            guard let origin, origin.scheme == "https", let host = origin.host, Trust.mail(origin),
+                  let resolved = URL(string: "https://\(host)\(value)"),
+                  isTrustedSessionImagePath(resolved.path) else { return nil }
+            return resolved
         }
         let candidate = value.hasPrefix("//") ? "https:" + value : value
         guard let parts = URLComponents(string: candidate), parts.scheme?.lowercased() == "https",
               parts.user == nil, parts.password == nil, parts.port == nil,
               let host = parts.host?.lowercased(), isTrustedMailHost(host),
-              let url = parts.url, parts.path.lowercased().hasPrefix("/zm/") else { return nil }
+              let url = parts.url, isTrustedSessionImagePath(parts.path) else { return nil }
         return url
     }
 

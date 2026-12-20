@@ -43,7 +43,7 @@ struct InboxPage {
         }.sorted { $0.path.count > $1.path.count }.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
     }
     func get(_ url: URL, cookies: [HTTPCookie], csrf: String, browser: WKWebView? = nil) async throws -> [[String: Any]] {
-        guard Trust.mail(url) else { throw MailFailure.response }
+        guard Trust.mail(url), let host = url.host else { throw MailFailure.response }
         if let browser {
             let data = try await browserRequest(url,csrf:csrf,browser:browser)
             guard let rows = data as? [[String:Any]] else { throw MailFailure.response }; return rows
@@ -51,7 +51,7 @@ struct InboxPage {
         var request = URLRequest(url: url)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15", forHTTPHeaderField:"User-Agent")
-        request.setValue("https://\(url.host!)/zm/",forHTTPHeaderField:"Referer")
+        request.setValue("https://\(host)/zm/",forHTTPHeaderField:"Referer")
         request.setValue(Self.cookieHeader(cookies, for: url), forHTTPHeaderField: "Cookie")
         request.setValue("zmrcsr=\(csrf)", forHTTPHeaderField: "X-ZCSRF-TOKEN")
         let (bytes, response) = try await session.bytes(for: request)
@@ -99,13 +99,16 @@ struct InboxPage {
         guard let cookie = cookies.first(where:{$0.name == "zmcsr" && !Self.cookieHeader([$0],for:origin.appendingPathComponent("api/accounts")).isEmpty}) else { throw MailFailure.auth }; return cookie.value
     }
     func browserRequest(_ url:URL,csrf:String,browser:WKWebView,method:String = "GET",body:[String:Any]? = nil,binary:Bool = false,upload:Data? = nil,responseLimit:Int = 4*1024*1024,detailedErrors:Bool = false,onProgress: ((Int64, Int64) -> Void)? = nil) async throws -> Any {
-        guard Trust.mail(url),Trust.mail(browser.url),browser.url?.host == url.host,["GET","POST","PUT","DELETE"].contains(method),(url.path == "/api/accounts" || url.path.hasPrefix("/api/accounts/")) else { throw MailFailure.auth }
+        guard Trust.mail(url), let host = url.host, Trust.mail(browser.url), browser.url?.host == host, ["GET","POST","PUT","DELETE"].contains(method), (url.path == "/api/accounts" || url.path.hasPrefix("/api/accounts/")) else { throw MailFailure.auth }
         if let upload, let onProgress {
             guard method == "POST", body == nil, !binary else { throw MailFailure.response }
             return try await nativeUpload(upload, url: url, csrf: csrf, browser: browser,
                                           detailedErrors: detailedErrors, onProgress: onProgress)
         }
-        let payload = try body.map{String(data:try JSONSerialization.data(withJSONObject:$0),encoding:.utf8)!} ?? ""
+        let payload = try body.map { data -> String in
+            guard let text = String(data: try JSONSerialization.data(withJSONObject: data), encoding: .utf8) else { throw MailFailure.response }
+            return text
+        } ?? ""
         let result = try await browser.callAsyncJavaScript("""
             if (location.origin !== expectedOrigin) throw new Error('origin');
             const abort = new AbortController(), timer = setTimeout(() => abort.abort(), 25000);
@@ -121,7 +124,7 @@ struct InboxPage {
                 if(binary && response.status===200){let text='';for(let i=0;i<bytes.length;i+=16384)text+=String.fromCharCode(...bytes.subarray(i,i+16384));return {http:200,base64:btoa(text)};}
                 return {http:response.status,body:new TextDecoder().decode(bytes)};
             } finally {clearTimeout(timer);}
-            """,arguments:["url":url.absoluteString,"csrf":csrf,"expectedOrigin":"https://\(url.host!)","method":method,"payload":payload,"binary":binary,"upload":upload?.base64EncodedString() ?? "","limit":binary ? 25*1024*1024 : min(max(responseLimit, 1), MailBodyPolicy.maximumResponseBytes)],in:nil,contentWorld:.defaultClient)
+            """,arguments:["url":url.absoluteString,"csrf":csrf,"expectedOrigin":"https://\(host)","method":method,"payload":payload,"binary":binary,"upload":upload?.base64EncodedString() ?? "","limit":binary ? 25*1024*1024 : min(max(responseLimit, 1), MailBodyPolicy.maximumResponseBytes)],in:nil,contentWorld:.defaultClient)
         guard let response = result as? [String:Any],let code = response["http"] as? Int else { throw MailFailure.response }
         if binary,code == 200,let encoded = response["base64"] as? String,let data = Data(base64Encoded:encoded) { return data }
         guard let json = response["body"] as? String else { throw MailFailure.response }
@@ -154,8 +157,10 @@ struct InboxPage {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         request.setValue(userAgent ?? "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
-        request.setValue("https://\(url.host!)/zm/", forHTTPHeaderField: "Referer")
-        request.setValue("https://\(url.host!)", forHTTPHeaderField: "Origin")
+        if let host = url.host {
+            request.setValue("https://\(host)/zm/", forHTTPHeaderField: "Referer")
+            request.setValue("https://\(host)", forHTTPHeaderField: "Origin")
+        }
         request.setValue(Self.cookieHeader(cookies, for: url), forHTTPHeaderField: "Cookie")
         request.setValue("zmrcsr=\(csrf)", forHTTPHeaderField: "X-ZCSRF-TOKEN")
         request.httpShouldHandleCookies = false
@@ -234,13 +239,13 @@ struct InboxPage {
     /// response must decode as a supported raster format. Uses direct URLSession with
     /// the account data store cookies without navigating the background browser.
     func sessionImage(_ url:URL,origin:URL,store:WKWebsiteDataStore) async throws -> Data {
-        guard let host = url.host?.lowercased(),url.scheme == "https",url.user == nil,url.password == nil,url.port == nil,
-              url.path.lowercased().hasPrefix("/zm/"),Trust.mail(origin),
+        guard let host = url.host?.lowercased(), let originHost = origin.host, url.scheme == "https",url.user == nil,url.password == nil,url.port == nil,
+              MailInlineImageReference.isTrustedSessionImagePath(url.path),Trust.mail(origin),
               Region.all.contains(where:{host == "mail.\($0.domain)" || host.hasSuffix("-zmud.\($0.domain)")}) else { throw MailFailure.auth }
         let cookies = await store.httpCookieStore.allCookies()
         var request = URLRequest(url: url)
         request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
-        request.setValue("https://\(origin.host!)/zm/", forHTTPHeaderField: "Referer")
+        request.setValue("https://\(originHost)/zm/", forHTTPHeaderField: "Referer")
         request.setValue(Self.cookieHeader(cookies, for: url), forHTTPHeaderField: "Cookie")
         let (bytes, response) = try await session.bytes(for: request)
         guard let http = response as? HTTPURLResponse else { throw MailFailure.response }
@@ -262,7 +267,7 @@ struct InboxPage {
         let result = try await browserRequest(url,csrf:token,browser:browser,method:"POST",body:body,detailedErrors:true)
         return try Self.sentMessageID(result)
     }
-    static func sentMessageID(_ result: Any) throws -> String {
+    nonisolated static func sentMessageID(_ result: Any) throws -> String {
         let row: [String: Any]?
         if let object = result as? [String: Any] { row = object }
         else if let list = result as? [[String: Any]], list.count == 1 { row = list[0] }
@@ -295,7 +300,7 @@ struct InboxPage {
         return ["storeName":storeName,"attachmentPath":path,"attachmentName":file]
     }
 
-    static func uploadShapeFailure(_ response: Any, inline: Bool, requestBytes: Int) -> MailUploadResponseFailure {
+    nonisolated static func uploadShapeFailure(_ response: Any, inline: Bool, requestBytes: Int) -> MailUploadResponseFailure {
         let row = response as? [String: Any]
         var checks: [String] = row == nil ? ["data-object"] : []
         if let row {

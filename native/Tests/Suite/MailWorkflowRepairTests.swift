@@ -175,6 +175,23 @@ import AppKit
         let lazy = try await MailComposeSource.prepare(MailDraft(accountID: a.id, from: "own@example.test", mode: "reply", source: lazySource), state: state)
         require(lazy.source?.html.contains("src=\"https://images.example.test/logo.png\"") == true, "reply preserves recognized lazy image sources through sanitization")
     } catch { require(false, "lazy source fixture failed") }
+    let mailDisplayInline = MailAttachment(id: "140150536282420040", name: "1.png", size: png.count, cid: "image009.png@01DD2F07.D0709AA0")
+    let mailDisplaySource = MailDetail(
+        message: message(309),
+        from: "sender@example.test",
+        to: "own@example.test",
+        cc: "",
+        replyTo: "",
+        html: "<p>Signature</p><img src=\"/mail/ImageDisplay?na=100&amp;nmsgId=309&amp;f=1.png&amp;mode=inline&amp;cid=image009.png@01DD2F07.D0709AA0&amp;\" alt=\"BURPLAS\">",
+        attachments: [],
+        inline: [mailDisplayInline]
+    )
+    do {
+        let preparedDisplay = try await MailComposeSource.prepare(MailDraft(accountID: a.id, from: "own@example.test", mode: "reply", source: mailDisplaySource), state: state)
+        require(preparedDisplay.source?.html.contains("data:image/png;base64,") == true &&
+                preparedDisplay.source?.html.contains("/mail/ImageDisplay") == false,
+                "reply materializes /mail/ImageDisplay inline CID bytes into data URL")
+    } catch { require(false, "mail ImageDisplay reply source preparation failed: \(error)") }
     let orphan = MailAttachment(id: "903", name: "orphan.png", size: png.count, cid: "")
     let orphanDetail = MailDetail(message: message(302), from: "sender@example.test", to: "own@example.test", cc: "", replyTo: "", html: "<p>No embedded reference</p>", attachments: [], inline: [orphan])
     require(orphanDetail.visibleAttachments.map(\.id) == [orphan.id], "manifest images without CID are exposed as attachments rather than silently lost")
@@ -265,6 +282,53 @@ import AppKit
     state.messageStore[message(400).key] = message(400)
     state.perform(.notSpam, on: [message(400)])
     require(state.messageStore[message(400).key] == nil, "non-spam acknowledgement immediately removes old-folder row")
+
+    // Send-auth failure records sendAuthRequiredAccounts, per-account outbox filtering works,
+    // and editDraft/deleteDraft cleanly recover or cancel failed jobs without stranding drafts.
+    var authFailedDraft = MailDraft(accountID: a.id, from: "own@example.test", mode: "reply", source: nil,
+                                    to: "agustin@example.test", subject: "Re: RFQ", body: "Hello")
+    var authFailedJob = OutboxItem(accountID: a.id, from: "own@example.test", to: "agustin@example.test",
+                                   subject: "Re: RFQ", html: "<p>Hello</p>")
+    authFailedJob.draftID = authFailedDraft.id
+    authFailedDraft.state = "queued"
+    authFailedDraft.queuedItemID = authFailedJob.id
+    try! state.draftStore.save(authFailedDraft)
+    require(state.outboxStore.enqueue(authFailedJob), "auth-failed regression job enqueues")
+    state.outboxSendHook = { _ in throw MailFailure.auth }
+    await state.sendOutbox(authFailedJob.id)
+    require(state.sendAuthRequiredAccounts.contains(a.id), "send auth failure flags account for send re-authentication")
+    require(state.outboxItems(accountID: a.id).contains(where: { $0.id == authFailedJob.id }),
+            "per-account outbox filter returns the account's failed send job")
+    require(state.outboxItems(accountID: "other-account").isEmpty,
+            "per-account outbox filter isolates other accounts")
+    state.showOutbox(accountID: a.id)
+    require(state.scope.kind == .outbox && state.scope.accountID == a.id,
+            "showOutbox scopes to the requested account")
+    state.editDraft(authFailedDraft)
+    let recoveredComposer = state.composeControllers.first(where: { $0.model.draft.id == authFailedDraft.id })
+    require(recoveredComposer != nil && recoveredComposer?.model.draft.state == "editing",
+            "opening a failed draft cancels the failed outbox attempt and reopens the composer")
+    require(!state.outbox.contains(where: { $0.id == authFailedJob.id }),
+            "cancelled failed outbox attempt is removed from active outbox")
+    require(!state.sendAuthRequiredAccounts.contains(a.id),
+            "cancelling the last auth-failed outbox job clears the stale send-auth badge")
+    recoveredComposer?.close(save: false)
+
+    var deleteTargetDraft = MailDraft(accountID: a.id, from: "own@example.test", mode: "new", source: nil,
+                                      to: "cleanup@example.test", subject: "Cleanup", body: "Body")
+    var deleteTargetJob = OutboxItem(accountID: a.id, from: "own@example.test", to: "cleanup@example.test",
+                                     subject: "Cleanup", html: "<p>Body</p>")
+    deleteTargetJob.draftID = deleteTargetDraft.id
+    deleteTargetDraft.state = "queued"
+    deleteTargetDraft.queuedItemID = deleteTargetJob.id
+    try! state.draftStore.save(deleteTargetDraft)
+    require(state.outboxStore.enqueue(deleteTargetJob), "deleteDraft regression job enqueues")
+    await state.sendOutbox(deleteTargetJob.id)
+    require(state.deleteDraft(deleteTargetDraft), "deleting a failed draft succeeds")
+    require(!state.outbox.contains(where: { $0.id == deleteTargetJob.id }) &&
+            !state.draftStore.all(accounts: [a.id]).contains(where: { $0.id == deleteTargetDraft.id }),
+            "deleting a failed draft also cancels its failed outbox job")
+
     await runMailCommonFeatureTests(state, root: root, require)
     await runWorkflowPaginationRepairTests(require)
 }

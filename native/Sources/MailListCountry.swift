@@ -54,7 +54,7 @@ extension AppState {
             try Task.checkCancellation()
             guard self.acceptsContextAction(accountID: message.accountID, lifetime: lifetime) else { throw CancellationError() }
             let source: MailSourceIP
-            if let credential = zohoOAuthAccounts.first(where: { $0.email == context.email }) {
+            if let credential = ZohoOAuthCredential.find(email: context.email) {
                 let object = try await ZohoOAuthManager.shared.objectRequest(
                     path: "folders/\(message.folderID)/messages/\(message.id)/header", query: ["raw": "false"], credential: credential)
                 guard Trust.numericID(object["messageId"]) == message.id, let headers = object["headerContent"] as? [String: Any] else { throw MailFailure.response }
