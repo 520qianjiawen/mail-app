@@ -37,7 +37,13 @@ func runAtlasQuoteDeliveryTests(_ check: (Bool, String) -> Void) async {
             check(document.pageCount >= 2, "long quote specs span multiple PDF pages")
             let pages = (0..<document.pageCount).compactMap { document.page(at: $0)?.string }
             check(pages.count == document.pageCount && pages.allSatisfy { $0.contains(quote.number) }, "quote identifier is printed on all pages")
-            check(pages.contains(where: { $0.contains("FINAL_OPTION") }), "final row survives pagination")
+            let foundFinalRow = pages.contains(where: { $0.contains("FINAL_OPTION") })
+            if !foundFinalRow {
+                for (index, content) in pages.enumerated() {
+                    print("Atlas PDF fixture extract page \(index + 1)/\(pages.count): \(String(reflecting: String(content.suffix(460))))")
+                }
+            }
+            check(foundFinalRow, "final row survives pagination")
         } else { check(false, "native quote renderer returns a readable PDF") }
         let attachment = AtlasQuoteAttachment(quoteID: quote.id, revision: try quote.revision(), pdfDigest: AtlasQuoteAttachment.digest(pdf),
                                               filename: quote.pdfName, recipient: recipient)
