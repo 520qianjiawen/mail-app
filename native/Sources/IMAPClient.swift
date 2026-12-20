@@ -7,6 +7,24 @@ enum IMAPClientError: LocalizedError {
     case authFailed(String)
     case commandFailed(String)
     case protocolError(String)
+    case trashUnavailable
+    case scopedDeleteUnsupported
+    case scopedMoveUnsupported
+    case mailboxUnavailable
+    case sameMailbox
+    case invalidMutationUID
+
+    var safeMutationMessage: String? {
+        switch self {
+        case .trashUnavailable: return "找不到回收站，未删除邮件"
+        case .scopedDeleteUnsupported: return "服务器不支持按邮件永久删除，未删除邮件"
+        case .scopedMoveUnsupported: return "服务器不支持安全移动，未移动邮件"
+        case .mailboxUnavailable: return "找不到邮件文件夹，请刷新后重试"
+        case .sameMailbox: return "邮件已在目标文件夹"
+        case .invalidMutationUID: return "邮件编号无效，请刷新后重试"
+        default: return nil
+        }
+    }
 
     var errorDescription: String? {
         switch self {
@@ -15,6 +33,9 @@ enum IMAPClientError: LocalizedError {
         case .authFailed(let msg): return "IMAP 登录失败：\(msg)"
         case .commandFailed(let msg): return "IMAP 操作失败：\(msg)"
         case .protocolError(let msg): return "IMAP 协议解析失败：\(msg)"
+        case .trashUnavailable, .scopedDeleteUnsupported, .scopedMoveUnsupported,
+             .mailboxUnavailable, .sameMailbox, .invalidMutationUID:
+            return safeMutationMessage
         }
     }
 }
@@ -138,12 +159,14 @@ final class IMAPConnection {
             }
             _ = try await command("STARTTLS")
             conn.startTLS()
+            capabilities.removeAll()
             if let capResp = try? await command("CAPABILITY") {
                 parseCapabilities(from: capResp)
             }
         }
         do {
             let loginResp = try await command("LOGIN \(Self.quote(config.effectiveUsername)) \(Self.quote(password))")
+            capabilities.removeAll()
             parseCapabilities(from: loginResp)
         } catch {
             throw IMAPClientError.authFailed(error.localizedDescription)
@@ -158,13 +181,22 @@ final class IMAPConnection {
     }
 
     private func parseCapabilities(from resp: Response) {
-        for line in resp.untaggedLines + [resp.text] {
-            let upper = line.uppercased()
-            guard upper.contains("CAPABILITY") else { continue }
-            for token in upper.components(separatedBy: CharacterSet(charactersIn: " []()")) where !token.isEmpty {
-                capabilities.insert(token)
-            }
+        if let tokens = Self.advertisedCapabilities(lines: resp.untaggedLines, taggedText: resp.text) {
+            capabilities = tokens
         }
+    }
+
+    static func advertisedCapabilities(lines: [String], taggedText: String) -> Set<String>? {
+        func tokens(_ text: Substring) -> Set<String> {
+            Set(text.uppercased().split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init))
+        }
+        for line in lines.reversed() where line.uppercased().hasPrefix("* CAPABILITY ") {
+            return tokens(line.dropFirst("* CAPABILITY ".count))
+        }
+        if taggedText.uppercased().hasPrefix("[CAPABILITY "), let close = taggedText.firstIndex(of: "]") {
+            return tokens(taggedText[..<close].dropFirst("[CAPABILITY ".count))
+        }
+        return nil
     }
 
     func logout() async {
@@ -626,66 +658,97 @@ enum IMAPClient {
         defer { client.close() }
         try await client.connectAndLogin(config: config, password: password)
 
-        let grouped = Dictionary(grouping: messages, by: { $0.folderID })
-        for (folderID, items) in grouped {
-            guard let sourceFolder = context.folders.first(where: { $0.id == folderID }) else { continue }
-            let mailbox = sourceFolder.type.isEmpty ? "INBOX" : sourceFolder.type
-            _ = try await client.command("SELECT \(IMAPConnection.quote(mailbox))")
-            let uidSet = items.map(\.id).joined(separator: ",")
-
-            switch action {
-            case .read:
-                _ = try await client.command("UID STORE \(uidSet) +FLAGS.SILENT (\\Seen)")
-            case .unread:
-                _ = try await client.command("UID STORE \(uidSet) -FLAGS.SILENT (\\Seen)")
-            case .flag(let flag):
-                let add = flag != "flag_not_set" && !flag.isEmpty
-                _ = try await client.command("UID STORE \(uidSet) \(add ? "+" : "-")FLAGS.SILENT (\\Flagged)")
-            case .trash:
-                if sourceFolder.systemName == "Trash" {
-                    _ = try await client.command("UID STORE \(uidSet) +FLAGS.SILENT (\\Deleted)")
-                    _ = try await client.command("EXPUNGE")
-                } else if let trash = context.folders.first(where: { $0.systemName == "Trash" }) {
-                    try await moveUIDs(uidSet, to: trash.type, client: client)
-                } else {
-                    _ = try await client.command("UID STORE \(uidSet) +FLAGS.SILENT (\\Deleted)")
-                    _ = try await client.command("EXPUNGE")
-                }
-            case .spam:
-                if let spam = context.folders.first(where: { $0.systemName == "Spam" }) {
-                    try await moveUIDs(uidSet, to: spam.type, client: client)
-                }
-            case .notSpam:
-                if let inbox = context.inbox {
-                    try await moveUIDs(uidSet, to: inbox.type, client: client)
-                }
-            case .move(let destID):
-                if let dest = context.folders.first(where: { $0.id == destID }) {
-                    try await moveUIDs(uidSet, to: dest.type, client: client)
-                }
-            case .archive:
-                if let archive = context.folders.first(where: { $0.name.lowercased() == "archive" || $0.name == "归档" }) {
-                    try await moveUIDs(uidSet, to: archive.type, client: client)
-                }
-            case .unarchive:
-                if let inbox = context.inbox {
-                    try await moveUIDs(uidSet, to: inbox.type, client: client)
-                }
-            case .pin, .snooze, .label:
-                break
+        let plans = try mutationPlans(
+            action: action, messages: messages, context: context, capabilities: client.capabilities
+        )
+        for plan in plans {
+            _ = try await client.command("SELECT \(IMAPConnection.quote(plan.mailbox))")
+            for command in plan.commands {
+                _ = try await client.command(command)
             }
         }
         await client.logout()
     }
 
-    private static func moveUIDs(_ uidSet: String, to destination: String, client: IMAPConnection) async throws {
-        let quoted = IMAPConnection.quote(destination)
-        if client.capabilities.contains("MOVE") {
-            _ = try await client.command("UID MOVE \(uidSet) \(quoted)")
-        } else {
-            _ = try await client.command("UID COPY \(uidSet) \(quoted)")
-            _ = try await client.command("UID STORE \(uidSet) +FLAGS.SILENT (\\Deleted)")
-            _ = try await client.command("EXPUNGE")
+    struct MutationPlan {
+        let mailbox: String
+        let commands: [String]
+    }
+
+    /// Build all plans before mutating any mailbox. Never use mailbox-wide EXPUNGE
+    /// or CLOSE for a selection, even on servers without MOVE or UIDPLUS.
+    static func mutationPlans(
+        action: MailAction, messages: [MailMessage], context: MailboxSession, capabilities: Set<String>
+    ) throws -> [MutationPlan] {
+        switch action {
+        case .pin, .snooze, .label: return []
+        default: break
+        }
+        let rev2 = capabilities.contains("IMAP4REV2")
+        let canMove = rev2 || capabilities.contains("MOVE")
+        let canExpungeUIDs = rev2 || capabilities.contains("UIDPLUS")
+        let folders = context.folders
+        func usableMailbox(_ name: String) -> Bool {
+            !name.isEmpty && !name.utf8.contains(where: { $0 == 0 || $0 == 10 || $0 == 13 })
+        }
+
+        return try Dictionary(grouping: messages, by: \.folderID).sorted { $0.key < $1.key }.map { folderID, items in
+            guard let source = folders.first(where: { $0.id == folderID }), usableMailbox(source.type) else {
+                throw IMAPClientError.mailboxUnavailable
+            }
+            let ids = try items.map { item -> String in
+                guard !item.id.isEmpty, item.id.utf8.allSatisfy({ (48...57).contains($0) }),
+                      let uid = UInt32(item.id), uid > 0 else { throw IMAPClientError.invalidMutationUID }
+                return String(uid)
+            }
+            let uidSet = ids.joined(separator: ",")
+            let markDeleted = "UID STORE \(uidSet) +FLAGS.SILENT (\\Deleted)"
+            let expunge = "UID EXPUNGE \(uidSet)"
+            func move(to destination: MailFolder?) throws -> [String] {
+                guard let destination, usableMailbox(destination.type) else {
+                    throw IMAPClientError.mailboxUnavailable
+                }
+                guard source.id != destination.id, source.type != destination.type,
+                      !(source.type.uppercased() == "INBOX" && destination.type.uppercased() == "INBOX") else {
+                    throw IMAPClientError.sameMailbox
+                }
+                let quoted = IMAPConnection.quote(destination.type)
+                if canMove { return ["UID MOVE \(uidSet) \(quoted)"] }
+                guard canExpungeUIDs else { throw IMAPClientError.scopedMoveUnsupported }
+                return ["UID COPY \(uidSet) \(quoted)", markDeleted, expunge]
+            }
+
+            let commands: [String]
+            switch action {
+            case .read:
+                commands = ["UID STORE \(uidSet) +FLAGS.SILENT (\\Seen)"]
+            case .unread:
+                commands = ["UID STORE \(uidSet) -FLAGS.SILENT (\\Seen)"]
+            case .flag(let flag):
+                let add = flag != "flag_not_set" && !flag.isEmpty
+                commands = ["UID STORE \(uidSet) \(add ? "+" : "-")FLAGS.SILENT (\\Flagged)"]
+            case .trash:
+                if source.systemName == "Trash" {
+                    guard canExpungeUIDs else { throw IMAPClientError.scopedDeleteUnsupported }
+                    commands = [markDeleted, expunge]
+                } else {
+                    guard let trash = folders.first(where: { $0.systemName == "Trash" }), usableMailbox(trash.type) else {
+                        throw IMAPClientError.trashUnavailable
+                    }
+                    commands = try move(to: trash)
+                }
+            case .spam:
+                commands = try move(to: folders.first(where: { $0.systemName == "Spam" }))
+            case .notSpam, .unarchive:
+                commands = try move(to: context.inbox)
+            case .move(let id):
+                commands = try move(to: folders.first(where: { $0.id == id }))
+            case .archive:
+                commands = try move(to: folders.first(where: { $0.name.lowercased() == "archive" || $0.name == "归档" }))
+            case .pin, .snooze, .label:
+                commands = []
+            }
+            return MutationPlan(mailbox: source.type, commands: commands)
         }
     }
 

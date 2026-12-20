@@ -40,6 +40,7 @@ xcrun swiftc -swift-version 5 -O -parse-as-library -target arm64-apple-macosx14.
   "$native_root/Sources/MailAPI.swift" \
   "$native_root/Sources/MailboxAPI.swift" \
   "$native_root/Sources/ZohoAPI.swift" \
+  "$native_root/Sources/KeychainStore.swift" \
   "$native_root/Sources/ZohoOAuthManager.swift" \
   "$native_root/Tests/APIHarness.swift" \
   -o "$native_test_dir/api-tests"
@@ -60,3 +61,4 @@ xcrun swiftc -swift-version 5 -O -D MAIL_LITE_TESTS -target arm64-apple-macosx14
   "$native_root/Tests/Runner/main.swift" \
   -o "$native_test_dir/self-tests"
 "$native_test_dir/self-tests" --self-test
+"$native_test_dir/self-tests" --smtp-test

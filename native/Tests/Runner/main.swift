@@ -4,6 +4,19 @@ import Foundation
 MainActor.assumeIsolated {
     if CommandLine.arguments.contains("--self-test") || CommandLine.arguments.count == 1 {
         runSelfTests()
+    } else if CommandLine.arguments.contains("--smtp-test") {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+        Task { @MainActor in
+            var checks = 0, failures = 0
+            await runMailSMTPOutcomeTests { passed, label in
+                checks += 1
+                if !passed { failures += 1; print("FAIL [smtp]: \(label)") }
+            }
+            print("\(failures == 0 ? "PASS" : "FAIL"): \(checks) isolated SMTP outcome checks (\(failures) failures).")
+            fflush(stdout); exit(failures == 0 ? 0 : 1)
+        }
+        app.run()
     } else if CommandLine.arguments.contains("--send-repair-test") {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)

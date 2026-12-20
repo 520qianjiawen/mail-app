@@ -3,16 +3,72 @@ import Foundation
 enum SMTPClientError: LocalizedError {
     case greeting(String)
     case startTLSUnsupported
-    case authFailed(String)
+    case authFailed(Int, String)
     case commandFailed(Int, String)
 
     var errorDescription: String? {
         switch self {
         case .greeting(let msg): return "SMTP 握手失败：\(msg)"
         case .startTLSUnsupported: return "服务器不支持 STARTTLS 加密"
-        case .authFailed(let msg): return "SMTP 登录认证失败：\(msg)"
+        case .authFailed(let code, let msg): return "SMTP 登录认证失败 (\(code))：\(msg)"
         case .commandFailed(let code, let msg): return "SMTP 错误 (\(code))：\(msg)"
         }
+    }
+}
+
+enum SMTPSendStage: String {
+    case session = "建立 SMTP 会话"
+    case sender = "确认 SMTP 发件人"
+    case recipient = "确认 SMTP 收件人"
+    case data = "请求 SMTP 上传"
+    case body = "上传 SMTP 正文"
+    case prepareCommit = "保存 SMTP 发送状态"
+    case finalReply = "确认 SMTP 接收结果"
+}
+
+struct SMTPSendFailure: Error {
+    let stage: SMTPSendStage
+    let code: Int?
+    let authenticationFailed: Bool
+    let requiresSTARTTLS: Bool
+
+    init(stage: SMTPSendStage, error: Error) {
+        self.stage = stage
+        if let smtp = error as? SMTPClientError {
+            switch smtp {
+            case .commandFailed(let value, _): code = value; authenticationFailed = false
+            case .authFailed(let value, _): code = value; authenticationFailed = true
+            default: code = nil; authenticationFailed = false
+            }
+            if case .startTLSUnsupported = smtp { requiresSTARTTLS = true } else { requiresSTARTTLS = false }
+        } else {
+            code = nil
+            authenticationFailed = false
+            requiresSTARTTLS = false
+        }
+    }
+
+    var acceptanceUncertain: Bool {
+        stage == .finalReply && !(code.map { (400...599).contains($0) } ?? false)
+    }
+
+    var label: String {
+        if authenticationFailed {
+            let suffix = code.map { "（SMTP \($0)）" } ?? ""
+            if let code, (400...499).contains(code) { return "服务器暂时无法完成登录认证\(suffix)，请稍后重试" }
+            return "登录认证失败\(suffix)，请检查账号、密码或应用专用密码"
+        }
+        if requiresSTARTTLS { return "服务器未提供所需的 STARTTLS 加密" }
+        if let code, (400...599).contains(code) {
+            switch stage {
+            case .sender: return "服务器拒绝发件地址（SMTP \(code)）"
+            case .recipient: return "服务器拒绝收件地址（SMTP \(code)）；这封邮件未发给任何收件人"
+            default: return "服务器拒绝本次提交（SMTP \(code)）"
+            }
+        }
+        if acceptanceUncertain { return "未收到服务器明确回执，请先核对已发送邮件" }
+        if stage == .prepareCommit { return "发送状态未保存，邮件未提交" }
+        return "连接中断或服务器响应异常，邮件未提交"
     }
 }
 
@@ -26,20 +82,18 @@ enum SMTPClient {
 
     private static func readReply(_ conn: TLSLineConnection) async throws -> Reply {
         var lines: [String] = []
-        var code = 0
+        var code: Int?
         while true {
             let line = try await conn.readLine()
-            guard line.count >= 3, let parsed = Int(line.prefix(3)) else {
-                throw SMTPClientError.greeting(line)
-            }
+            guard let parsed = Int(line.prefix(3)), line.count >= 3, (200...599).contains(parsed),
+                  code == nil || code == parsed else { throw SMTPClientError.greeting(line) }
             code = parsed
-            let text = line.count > 4 ? String(line.dropFirst(4)) : ""
-            lines.append(text)
-            if line.count < 4 || line[line.index(line.startIndex, offsetBy: 3)] == " " {
-                break
-            }
+            guard line.count > 3 else { return Reply(code: parsed, lines: lines) }
+            let separator = line[line.index(line.startIndex, offsetBy: 3)]
+            guard separator == " " || separator == "-" else { throw SMTPClientError.greeting(line) }
+            lines.append(String(line.dropFirst(4)))
+            if separator == " " { return Reply(code: parsed, lines: lines) }
         }
-        return Reply(code: code, lines: lines)
     }
 
     private static func command(_ conn: TLSLineConnection, _ cmd: String, expected: Set<Int>) async throws -> Reply {
@@ -84,9 +138,9 @@ enum SMTPClient {
                 do {
                     _ = try await command(conn, "AUTH PLAIN \(b64)", expected: [235])
                     return conn
-                } catch {
-                    if !authLine.contains("LOGIN") {
-                        throw SMTPClientError.authFailed(error.localizedDescription)
+                } catch SMTPClientError.commandFailed(let code, let message) {
+                    if !authLine.contains("LOGIN") || !(500...599).contains(code) {
+                        throw SMTPClientError.authFailed(code, message)
                     }
                 }
             }
@@ -96,8 +150,8 @@ enum SMTPClient {
                 _ = try await command(conn, Data(user.utf8).base64EncodedString(), expected: [334])
                 _ = try await command(conn, Data(password.utf8).base64EncodedString(), expected: [235])
                 return conn
-            } catch {
-                throw SMTPClientError.authFailed(error.localizedDescription)
+            } catch SMTPClientError.commandFailed(let code, let message) {
+                throw SMTPClientError.authFailed(code, message)
             }
         } catch {
             conn.close()
@@ -116,39 +170,85 @@ enum SMTPClient {
         password: String,
         envelopeFrom: String,
         recipients: [String],
-        rawMessage: Data
+        rawMessage: Data,
+        beforeCommit: @MainActor () throws -> Void
     ) async throws {
-        let conn = try await connectAndAuthenticate(config: config, password: password)
+        let conn: TLSLineConnection
+        do { conn = try await connectAndAuthenticate(config: config, password: password) }
+        catch { throw SMTPSendFailure(stage: .session, error: error) }
         defer { conn.close() }
 
-        let cleanFrom = MailAddresses.extract(envelopeFrom).first ?? config.email
-        _ = try await command(conn, "MAIL FROM:<\(cleanFrom)>", expected: [250])
-        for rcpt in recipients {
-            let clean = MailAddresses.extract(rcpt).first ?? rcpt
-            guard !clean.isEmpty else { continue }
-            _ = try await command(conn, "RCPT TO:<\(clean)>", expected: [250, 251])
-        }
-        _ = try await command(conn, "DATA", expected: [354])
+        try await submitTransaction(
+            from: MailAddresses.extract(envelopeFrom).first ?? config.email,
+            recipients: recipients.map { MailAddresses.extract($0).first ?? $0 }.filter { !$0.isEmpty },
+            rawMessage: rawMessage,
+            issue: { line, expected in _ = try await command(conn, line, expected: expected) },
+            write: { data in try await conn.write(data) },
+            finalReply: {
+                let reply = try await readReply(conn)
+                guard reply.code == 250 else { throw SMTPClientError.commandFailed(reply.code, reply.message) }
+            },
+            beforeCommit: beforeCommit
+        )
+        _ = try? await command(conn, "QUIT", expected: [221, 250])
+    }
 
-        // RFC 5321 dot-stuffing: any line starting with '.' gets an extra '.'
-        let text = String(data: rawMessage, encoding: .utf8) ?? String(data: rawMessage, encoding: .isoLatin1) ?? ""
-        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+    static func submitTransaction(
+        from: String,
+        recipients: [String],
+        rawMessage: Data,
+        issue: (String, Set<Int>) async throws -> Void,
+        write: (Data) async throws -> Void,
+        finalReply: () async throws -> Void,
+        beforeCommit: @MainActor () throws -> Void
+    ) async throws {
+        var stage: SMTPSendStage = .sender
+        do {
+            try await issue("MAIL FROM:<\(from)>", [250])
+            stage = .recipient
+            for recipient in recipients {
+                try await issue("RCPT TO:<\(recipient)>", [250, 251, 252])
+            }
+            stage = .data
+            try await issue("DATA", [354])
+            stage = .body
+            try await write(stuffedBody(rawMessage))
+            stage = .prepareCommit
+            // Persist the uncertainty fence before the first byte of the DATA
+            // terminator can reach the server. A crash after that point may
+            // leave the app unable to know whether the server accepted.
+            try await beforeCommit()
+            stage = .finalReply
+            try await write(Data([0x2E, 0x0D, 0x0A]))
+            try await finalReply()
+        } catch {
+            throw SMTPSendFailure(stage: stage, error: error)
+        }
+    }
+
+    private static func stuffedBody(_ rawMessage: Data) -> Data {
+        // Work at byte level to preserve MIME bytes. Normalize line endings and
+        // dot-stuff all lines, so no line can submit DATA before the fence.
         var stuffed = Data()
         stuffed.reserveCapacity(rawMessage.count + 256)
-        for line in normalized.components(separatedBy: "\n") {
-            if line.hasPrefix(".") {
-                stuffed.append(0x2E)
+        var atLineStart = true
+        var previousCR = false
+        for byte in rawMessage {
+            if byte == 0x0A && previousCR {
+                previousCR = false
+                continue
             }
-            stuffed.append(contentsOf: line.utf8)
-            stuffed.append(contentsOf: [0x0D, 0x0A])
+            previousCR = byte == 0x0D
+            if byte == 0x0D || byte == 0x0A {
+                stuffed.append(contentsOf: [0x0D, 0x0A])
+                atLineStart = true
+            } else {
+                if atLineStart && byte == 0x2E { stuffed.append(0x2E) }
+                stuffed.append(byte)
+                atLineStart = false
+            }
         }
-        stuffed.append(contentsOf: [0x2E, 0x0D, 0x0A]) // ".\r\n"
-        try await conn.write(stuffed)
-
-        let dataReply = try await readReply(conn)
-        guard dataReply.code == 250 else {
-            throw SMTPClientError.commandFailed(dataReply.code, dataReply.message)
-        }
-        _ = try? await command(conn, "QUIT", expected: [221, 250])
+        if !atLineStart { stuffed.append(contentsOf: [0x0D, 0x0A]) }
+        return stuffed
     }
 }

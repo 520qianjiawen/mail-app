@@ -11,7 +11,12 @@ final class LocalSecretStore: @unchecked Sendable {
     private let directoryURL: URL
     private let keyURL: URL
     private let vaultURL: URL
-    private var cache: [String: [String: Data]]?
+
+    private typealias Records = [String: [String: Data]]
+
+    private enum VaultError: Error {
+        case invalidKey, missingKey, sealedDataUnavailable
+    }
 
     init(directory: URL? = nil) {
         let base = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -24,101 +29,89 @@ final class LocalSecretStore: @unchecked Sendable {
     func load(service: String, account: String) -> Data? {
         lock.lock()
         defer { lock.unlock() }
-        return ensureLoadedLocked()[service]?[account]
+        return (try? readVaultLocked())?.records[service]?[account]
     }
 
     func loadAll(service: String) -> [String: Data] {
         lock.lock()
         defer { lock.unlock() }
-        return ensureLoadedLocked()[service] ?? [:]
+        return (try? readVaultLocked())?.records[service] ?? [:]
     }
 
     @discardableResult
     func save(_ data: Data, service: String, account: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        var store = ensureLoadedLocked()
-        var bucket = store[service] ?? [:]
-        bucket[account] = data
-        store[service] = bucket
-        guard persistLocked(store) else { return false }
-        cache = store
-        return true
+        do {
+            var recordsAndKey = try readVaultLocked()
+            recordsAndKey.records[service, default: [:]][account] = data
+            try persistLocked(recordsAndKey.records, key: recordsAndKey.key)
+            return true
+        } catch {
+            return false
+        }
     }
 
     @discardableResult
     func delete(service: String, account: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        var store = ensureLoadedLocked()
-        guard var bucket = store[service] else { return true }
-        bucket.removeValue(forKey: account)
-        if bucket.isEmpty {
-            store.removeValue(forKey: service)
-        } else {
-            store[service] = bucket
-        }
-        guard persistLocked(store) else { return false }
-        cache = store
-        return true
-    }
-
-    // MARK: - Private
-
-    private func ensureLoadedLocked() -> [String: [String: Data]] {
-        if let cache { return cache }
-        var loaded: [String: [String: Data]] = [:]
-        if let key = readKeyLocked(),
-           let ciphertext = try? Data(contentsOf: vaultURL),
-           let box = try? AES.GCM.SealedBox(combined: ciphertext),
-           let plaintext = try? AES.GCM.open(box, using: key),
-           let decoded = try? JSONDecoder().decode([String: [String: Data]].self, from: plaintext) {
-            loaded = decoded
-        }
-        cache = loaded
-        return loaded
-    }
-
-    private func readKeyLocked() -> SymmetricKey? {
-        guard let raw = try? Data(contentsOf: keyURL), raw.count == 32 else { return nil }
-        return SymmetricKey(data: raw)
-    }
-
-    private func loadOrCreateKeyLocked() -> SymmetricKey? {
-        if let existing = readKeyLocked() { return existing }
         do {
-            try FileManager.default.createDirectory(
-                at: directoryURL,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
-            let key = SymmetricKey(size: .bits256)
-            let raw = key.withUnsafeBytes { Data($0) }
-            try raw.write(to: keyURL, options: .atomic)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyURL.path)
-            return key
-        } catch {
-            return nil
-        }
-    }
-
-    private func persistLocked(_ store: [String: [String: Data]]) -> Bool {
-        guard let key = loadOrCreateKeyLocked() else { return false }
-        do {
-            try FileManager.default.createDirectory(
-                at: directoryURL,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
-            let plaintext = try JSONEncoder().encode(store)
-            let sealed = try AES.GCM.seal(plaintext, using: key)
-            guard let combined = sealed.combined else { return false }
-            try combined.write(to: vaultURL, options: .atomic)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: vaultURL.path)
+            var recordsAndKey = try readVaultLocked()
+            guard var bucket = recordsAndKey.records[service], bucket.removeValue(forKey: account) != nil else { return true }
+            recordsAndKey.records[service] = bucket.isEmpty ? nil : bucket
+            try persistLocked(recordsAndKey.records, key: recordsAndKey.key)
             return true
         } catch {
             return false
         }
+    }
+
+    private func readIfPresent(_ url: URL) throws -> Data? {
+        do {
+            return try Data(contentsOf: url)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            // A symlink with an unavailable target is still an existing entry.
+            if (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil { throw error }
+            return nil
+        }
+    }
+
+    private func readVaultLocked() throws -> (records: Records, key: SymmetricKey?) {
+        // Read again before every mutation. Only an absent vault can be initialized;
+        // an existing vault that cannot be read must not be replaced.
+        let ciphertext = try readIfPresent(vaultURL)
+        let key = try readIfPresent(keyURL).map { raw in
+            guard raw.count == 32 else { throw VaultError.invalidKey }
+            return SymmetricKey(data: raw)
+        }
+        guard let ciphertext else { return ([:], key) }
+        guard let key else { throw VaultError.missingKey }
+        let box = try AES.GCM.SealedBox(combined: ciphertext)
+        let plaintext = try AES.GCM.open(box, using: key)
+        return (try JSONDecoder().decode(Records.self, from: plaintext), key)
+    }
+
+    private func persistLocked(_ records: Records, key existingKey: SymmetricKey?) throws {
+        try FileManager.default.createDirectory(
+            at: directoryURL,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        let key: SymmetricKey
+        if let existingKey {
+            key = existingKey
+        } else {
+            key = SymmetricKey(size: .bits256)
+            let raw = key.withUnsafeBytes { Data($0) }
+            try raw.write(to: keyURL, options: .withoutOverwriting)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyURL.path)
+        }
+        let plaintext = try JSONEncoder().encode(records)
+        let sealed = try AES.GCM.seal(plaintext, using: key)
+        guard let combined = sealed.combined else { throw VaultError.sealedDataUnavailable }
+        try combined.write(to: vaultURL, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: vaultURL.path)
     }
 }
 

@@ -1445,6 +1445,16 @@ enum ListFilter: Int, CaseIterable, Identifiable {
         throw MailFailure.response
     }
 
+    static func imapSourceFolder(for message: MailMessage, in context: MailboxSession) throws -> MailFolder {
+        // A UID identifies a message only within its original mailbox. Never
+        // substitute INBOX or another folder just because the source disappeared.
+        guard context.accountID == message.accountID, context.remoteID == message.remoteID,
+              context.origin == message.origin,
+              let folder = context.folders.first(where: { $0.id == message.folderID }),
+              !folder.type.isEmpty else { throw MailFailure.folder }
+        return folder
+    }
+
     func fetchReadingDetail(_ message: MailMessage) async throws -> MailDetail {
         if let fetch = syncHooks?.fetchDetail { return try await fetch(message) }
         if fixture { return fixtureDetail(message) }
@@ -1452,7 +1462,7 @@ enum ListFilter: Int, CaseIterable, Identifiable {
         if account.isIMAPSMTP {
             let (config, password) = try imapCredentials(for: account)
             let context = try await mailbox(account)
-            guard let folder = context.folders.first(where: { $0.id == message.folderID }) ?? context.inbox else { throw MailFailure.folder }
+            let folder = try Self.imapSourceFolder(for: message, in: context)
             let result = try await IMAPClient.fetchDetail(message: message, folder: folder, config: config, password: password)
             for (attID, data) in result.binaries {
                 let key = "attachment|\(message.key)|\(message.origin)|\(attID)"
@@ -1539,7 +1549,7 @@ enum ListFilter: Int, CaseIterable, Identifiable {
             if account.isIMAPSMTP {
                 let (config, password) = try self.imapCredentials(for: account)
                 let context = try await self.mailbox(account)
-                guard let folder = context.folders.first(where: { $0.id == message.folderID }) ?? context.inbox else { throw MailFailure.folder }
+                let folder = try Self.imapSourceFolder(for: message, in: context)
                 let result = try await IMAPClient.fetchDetail(message: message, folder: folder, config: config, password: password)
                 for (attID, data) in result.binaries {
                     self.imageBytes.insert(data, for: "attachment|\(message.key)|\(message.origin)|\(attID)")
@@ -1765,7 +1775,8 @@ enum ListFilter: Int, CaseIterable, Identifiable {
                     adjustCachedFolderUnread(accountID: accountID, folderDeltas: optimisticDeltas.mapValues { -$0 })
                 }
             }
-            status = "\(actionLabel(action))失败：\((error as? MailFailure)?.label ?? "请稍后重试")"
+            let message = (error as? IMAPClientError)?.safeMutationMessage ?? (error as? MailFailure)?.label ?? "请稍后重试"
+            status = "\(actionLabel(action))失败：\(message)"
         }
         guard active() else { return }
         rebuildRows()
@@ -2092,7 +2103,10 @@ enum ListFilter: Int, CaseIterable, Identifiable {
         let id = UUID().uuidString.lowercased()
         let cleanName = Trust.text(name, limit: 80).nonEmpty ?? config.email
         let account = MailAccount(id: id, name: cleanName, region: "imap", kind: .imapSmtp, imapSmtp: config)
-        _ = MailAccountKeychain.savePassword(password, for: id)
+        guard MailAccountKeychain.savePassword(password, for: id) else {
+            status = "未添加账号：无法写入本地凭据库，请检查文件权限或从备份恢复后重试"
+            return
+        }
         accounts.append(account)
         preferences.value.accounts.append(account)
         preferences.save()
@@ -2105,6 +2119,10 @@ enum ListFilter: Int, CaseIterable, Identifiable {
 
     func updateIMAPSMTPAccount(_ account: MailAccount, name: String, config: IMAPSMTPConfig, password: String) {
         guard let index = accounts.firstIndex(where: { $0.id == account.id }) else { return }
+        guard MailAccountKeychain.savePassword(password, for: account.id) else {
+            status = "未更新账号：无法写入本地凭据库，请检查文件权限或从备份恢复后重试"
+            return
+        }
         let cleanName = Trust.text(name, limit: 80).nonEmpty ?? config.email
         accounts[index].name = cleanName
         accounts[index].kind = .imapSmtp
@@ -2113,7 +2131,6 @@ enum ListFilter: Int, CaseIterable, Identifiable {
             preferences.value.accounts[prefIndex] = accounts[index]
             preferences.save()
         }
-        _ = MailAccountKeychain.savePassword(password, for: account.id)
         sessions[account.id] = nil
         accountErrors[account.id] = nil
         sendAuthRequiredAccounts.remove(account.id)
@@ -2940,15 +2957,17 @@ enum ListFilter: Int, CaseIterable, Identifiable {
                 )
                 try checkSendContext()
                 failureStage = "通过 SMTP 发送"
-                guard outboxStore.update(id, { $0.postStarted = true }) else { throw MailFailure.response }
-                postStarted = true
                 try await SMTPClient.send(
                     config: config,
                     password: password,
                     envelopeFrom: from,
                     recipients: addresses + copies + blind,
                     rawMessage: built.raw
-                )
+                ) {
+                    try checkSendContext()
+                    guard outboxStore.update(id, { $0.postStarted = true }) else { throw MailFailure.response }
+                    postStarted = true
+                }
                 guard finishAcknowledgedSend(item, messageID: built.messageID, context: context) else { return }
                 if let source = item.replySource {
                     markMessageReplied(source.key, id: source.id, threadID: source.threadID)
@@ -3343,10 +3362,13 @@ enum ListFilter: Int, CaseIterable, Identifiable {
             let uploadFailure = error as? MailUploadFailure
             let responseFailure = error as? MailUploadResponseFailure
             let officialFailure = error as? MailOfficialFailure
-            let rejected: Bool = !postStarted || imageFailure != nil || serverFailure?.definitelyRejected == true || (failure.map { [.auth, .rate, .rejected, .folder].contains($0) } ?? false)
-            let failureLabel = failureStage + "：" + ((error as? MailTrackingFailure)?.errorDescription ?? officialFailure?.label ?? responseFailure?.label ?? serverFailure?.label ?? uploadFailure?.label ?? imageFailure?.label ?? failure?.label ?? MailFailure.network.label)
+            let smtpFailure = error as? SMTPSendFailure
+            if let smtpFailure { failureStage = smtpFailure.stage.rawValue }
+            let rejected = smtpFailure.map { !$0.acceptanceUncertain } ?? (!postStarted || imageFailure != nil || serverFailure?.definitelyRejected == true || (failure.map { [.auth, .rate, .rejected, .folder].contains($0) } ?? false))
+            let failureLabel = failureStage + "：" + (smtpFailure?.label ?? (error as? MailTrackingFailure)?.errorDescription ?? officialFailure?.label ?? responseFailure?.label ?? serverFailure?.label ?? uploadFailure?.label ?? imageFailure?.label ?? failure?.label ?? MailFailure.network.label)
             let saved = outboxStore.update(id) {
                 $0.state = rejected ? "failed" : "uncertain"
+                if smtpFailure != nil, rejected { $0.postStarted = false }
                 $0.error = failureLabel
                 $0.serverFailure = serverFailure
                 $0.failureStage = failureStage

@@ -5,6 +5,9 @@ import WebKit
 @MainActor func runSelfTests() {
     var checks=0
     func require(_ condition:@autoclosure()->Bool,_ label:String) { checks+=1;if !condition() { print("FAIL: \(label)"); exit(1) } }
+    runMailIMAPMutationTests { require($0, $1) }
+    runMailLocalSecretStoreTests { require($0, $1) }
+    runMailIMAPSourceFolderTests { require($0, $1) }
     runMailOriginalHTMLTests { require($0, $1) }
     runMailSourceIPTests { require($0, $1) }
     let a = MailAccount(id:"one",name:"工作",region:"global"), b = MailAccount(id:"two",name:"个人",region:"global")
