@@ -19,7 +19,7 @@ final class AtlasReminders {
             let pending = await center.pendingNotificationRequests().filter { $0.identifier.hasPrefix(Self.prefix) }
             let auth = await center.notificationSettings().authorizationStatus
             guard !Task.isCancelled else { return }
-            let allowed = enabled && [.authorized, .provisional, .ephemeral].contains(auth)
+            let allowed = enabled && [.authorized, .provisional].contains(auth)
             let now = Date()
             let tasks = data.followups.compactMap { task -> Target? in
                 guard allowed, !task.done, task.due > now, data.inquiry(task.inquiry)?.active == true else { return nil }
