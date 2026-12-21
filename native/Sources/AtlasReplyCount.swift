@@ -86,3 +86,28 @@ struct AtlasReplySnapshot {
     let expectedAccounts: Set<String>
     let buckets: AtlasReplyBuckets
 }
+
+extension AtlasReplySnapshot {
+    /// Keep a previous same-day result during a refresh until comparable coverage is available.
+    func shouldPublish(over previous: Self?) -> Bool {
+        guard let previous, previous.day == day, previous.expectedAccounts == expectedAccounts else { return true }
+        return previous.checkedAccounts.isSubset(of: checkedAccounts) &&
+            Set(previous.replies.map(\.account)).isSubset(of: Set(replies.map(\.account)))
+    }
+}
+
+struct AtlasReplyMetricLabels {
+    let replies: String
+    let inquiries: String
+    let followups: String
+
+    init(replyCount: Int?, inquiries: Int, followups: Int, checking: Bool, partial: Bool) {
+        let unknown = checking ? "统计中" : "待核对"
+        let isUnverified = replyCount == nil || partial
+        replies = isUnverified && (replyCount ?? 0) == 0 ? unknown :
+            (partial ? "≥" : "") + (replyCount ?? 0).formatted()
+        self.inquiries = isUnverified && inquiries == 0 ? unknown : inquiries.formatted()
+        self.followups = isUnverified && followups == 0 ? unknown :
+            (isUnverified ? "≥" : "") + followups.formatted()
+    }
+}

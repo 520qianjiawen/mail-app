@@ -4169,7 +4169,8 @@ extension AppState {
         try await web.ready()
         return try await api.detail(message, store: web.store, browser: web.webView)
     }
-    func atlasScanTodayReplies(now: Date, links: [AtlasLink]) async -> AtlasReplySnapshot {
+    func atlasScanTodayReplies(now: Date, links: [AtlasLink],
+                               progress: @MainActor (AtlasReplySnapshot) -> Void = { _ in }) async -> AtlasReplySnapshot {
         let day = Calendar.current.dateInterval(of: .day, for: now)!
         let currentAccounts = accounts
         let expected = Set(currentAccounts.map(\.id))
@@ -4230,27 +4231,76 @@ extension AppState {
                          parentIDs: parents, threadID: message.threadID)
         }
 
+        let linkIDs = Dictionary(grouping: links, by: \.account).mapValues { rows in
+            Dictionary(grouping: rows, by: \.key).mapValues { Set($0.map(\.inquiry)) }
+        }
+
+        func snapshot() -> AtlasReplySnapshot {
+            let valid = Set(accounts.map(\.id))
+            var replies = AtlasSentReply.unique(observed.filter { valid.contains($0.account) }, in: day, through: Date())
+            // A legacy transport receipt without any ID may already be in Sent.
+            // Show a lower bound instead of counting an unmatchable pair twice.
+            for account in unknownLocalIDs {
+                let server = replies.filter { $0.account == account && $0.identifiers.contains(where: { $0.hasPrefix("remote:") }) }
+                let unmatched = replies.filter {
+                    $0.account == account && $0.identifiers.count == 1 && ($0.identifiers.first?.hasPrefix("local:") == true)
+                }
+                let omit = Set(unmatched.prefix(server.count).flatMap(\.identifiers))
+                replies.removeAll { $0.account == account && !$0.identifiers.isDisjoint(with: omit) }
+            }
+            let historyWindow = DateInterval(start: .distantPast, end: day.end)
+            let knownReplies = AtlasSentReply.unique(historical.filter { valid.contains($0.account) } + replies,
+                                                     in: historyWindow, through: now)
+            let buckets = AtlasReplyBuckets.classify(knownReplies, today: day, links: linkIDs, originals: originals, threads: threads)
+            return .init(day: day, replies: replies, checkedAccounts: checked.intersection(valid),
+                         expectedAccounts: expected.intersection(valid), buckets: buckets)
+        }
+        func publish() {
+            if !Task.isCancelled { progress(snapshot()) }
+        }
+
         if !fixture {
             let cachedDetails = Set(cache.detailKeys())
             let knownMessages = Array(messageStore.values)
+            var seededAccounts = Set<String>()
+            func recordCachedSent(_ account: MailAccount, _ context: MailboxSession, _ sent: MailFolder) {
+                guard seededAccounts.insert(account.id).inserted else { return }
+                for message in knownMessages where message.date < day.end && message.accountID == account.id &&
+                    message.remoteID == context.remoteID && message.origin == context.origin && message.folderID == sent.id {
+                    let detail = threadDetails[message.key] ?? (cachedDetails.contains(message.key) ? cache.detail(message) : nil)
+                    if let reply = headerReply(message, message.imapReplyHeader ?? detail?.rfcInReplyTo,
+                                               message.imapReferenceHeader ?? detail?.rfcReferences,
+                                               message.imapMessageID ?? detail?.rfcMessageID) {
+                        if day.contains(message.date) { observed.append(reply) }
+                        else { historical.append(reply) }
+                    }
+                }
+            }
+            for account in currentAccounts {
+                if let context = sessions[account.id], let sent = context.sent {
+                    recordCachedSent(account, context, sent)
+                }
+            }
+            publish()
+            var pendingHistory: [(MailAccount, MailMessage)] = []
+
+            func providerHeaders(_ account: MailAccount, _ message: MailMessage) async throws -> [String: String] {
+                if let credential = oauthCredential(for: account) {
+                    return try await api.oauthHeaders(message, credential: credential)
+                }
+                let web = session(account)
+                return try await api.headers(message, store: web.store, browser: web.webView)
+            }
+
             for account in currentAccounts {
                 guard !Task.isCancelled, acceptsLifetimeReply(accountID: account.id, lifetime: lifetime) else { continue }
                 do {
                     let context = try await mailbox(account)
                     guard let sent = context.sent else { continue }
-                    for message in knownMessages where message.date < day.start && message.accountID == account.id &&
-                        message.remoteID == context.remoteID && message.origin == context.origin && message.folderID == sent.id {
-                        let detail = threadDetails[message.key] ?? (cachedDetails.contains(message.key) ? cache.detail(message) : nil)
-                        if let reply = headerReply(message, message.imapReplyHeader ?? detail?.rfcInReplyTo,
-                                                   message.imapReferenceHeader ?? detail?.rfcReferences,
-                                                   message.imapMessageID ?? detail?.rfcMessageID) {
-                            historical.append(reply)
-                        }
-                    }
+                    recordCachedSent(account, context, sent)
                     var start = 1, complete = false, missingHeaders = false
                     var generation: UInt32?
                     var seen = Set<String>()
-                    let credential = account.isIMAPSMTP ? nil : oauthCredential(for: account)
                     let imapCredentials = account.isIMAPSMTP ? try self.imapCredentials(for: account) : nil
                     for _ in 0..<12 {
                         try Task.checkCancellation()
@@ -4273,7 +4323,10 @@ extension AppState {
                             let today = message.date >= day.start
                             if !today && message.imapReplyHeader == nil {
                                 // Only inspect older provider headers on an already-linked thread.
-                                guard let thread = message.threadID, threads[account.id]?[thread] != nil else { continue }
+                                if let thread = message.threadID, threads[account.id]?[thread] != nil {
+                                    pendingHistory.append((account, message))
+                                }
+                                continue
                             }
                             try Task.checkCancellation()
                             var replyHeader = message.imapReplyHeader
@@ -4281,12 +4334,7 @@ extension AppState {
                             var idHeader = message.imapMessageID
                             if replyHeader == nil {
                                 do {
-                                    let fields: [String: String]
-                                    if let credential { fields = try await api.oauthHeaders(message, credential: credential) }
-                                    else {
-                                        let web = session(account)
-                                        fields = try await api.headers(message, store: web.store, browser: web.webView)
-                                    }
+                                    let fields = try await providerHeaders(account, message)
                                     guard !fields.isEmpty else { throw MailFailure.response }
                                     replyHeader = fields["in-reply-to"]
                                     referenceHeader = fields["references"]
@@ -4294,7 +4342,10 @@ extension AppState {
                                 } catch { if today { missingHeaders = true }; continue }
                             }
                             if let reply = headerReply(message, replyHeader, referenceHeader, idHeader) {
-                                if today { observed.append(reply) }
+                                if today {
+                                    observed.append(reply)
+                                    publish()
+                                }
                                 else { historical.append(reply) }
                             }
                         }
@@ -4306,29 +4357,21 @@ extension AppState {
                     }
                     if complete && !missingHeaders && !unknownLocalIDs.contains(account.id) { checked.insert(account.id) }
                 } catch {}
+                publish()
+            }
+
+            // Older server lookups can be slow; never make today's confirmed counts wait for them.
+            for (account, message) in pendingHistory {
+                guard !Task.isCancelled else { break }
+                guard acceptsLifetimeReply(accountID: account.id, lifetime: lifetime) else { continue }
+                if let fields = try? await providerHeaders(account, message),
+                   let reply = headerReply(message, fields["in-reply-to"], fields["references"], fields["message-id"]) {
+                    historical.append(reply)
+                    publish()
+                }
             }
         }
-        let valid = Set(accounts.map(\.id))
-        var replies = AtlasSentReply.unique(observed.filter { valid.contains($0.account) }, in: day, through: Date())
-        // A legacy transport receipt without any ID may already be in Sent.
-        // Show a lower bound instead of counting an unmatchable pair twice.
-        for account in unknownLocalIDs {
-            let server = replies.filter { $0.account == account && $0.identifiers.contains(where: { $0.hasPrefix("remote:") }) }
-            let unmatched = replies.filter {
-                $0.account == account && $0.identifiers.count == 1 && ($0.identifiers.first?.hasPrefix("local:") == true)
-            }
-            let omit = Set(unmatched.prefix(server.count).flatMap(\.identifiers))
-            replies.removeAll { $0.account == account && !$0.identifiers.isDisjoint(with: omit) }
-        }
-        let linkIDs = Dictionary(grouping: links, by: \.account).mapValues { rows in
-            Dictionary(grouping: rows, by: \.key).mapValues { Set($0.map(\.inquiry)) }
-        }
-        let historyWindow = DateInterval(start: .distantPast, end: day.end)
-        let knownReplies = AtlasSentReply.unique(historical.filter { valid.contains($0.account) } + replies,
-                                                 in: historyWindow, through: now)
-        let buckets = AtlasReplyBuckets.classify(knownReplies, today: day, links: linkIDs, originals: originals, threads: threads)
-        return .init(day: day, replies: replies, checkedAccounts: checked.intersection(valid),
-                     expectedAccounts: expected.intersection(valid), buckets: buckets)
+        return snapshot()
     }
 
     func atlasConfirmedReplyKeys(in links: [AtlasLink]) -> Set<String> {

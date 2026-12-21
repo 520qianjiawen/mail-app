@@ -83,6 +83,9 @@ struct RootView: View {
         .onReceive(NotificationCenter.default.publisher(for: .atlasQuoteAcknowledged)) { _ in
             atlas.reconcileQuoteReceipts(state.atlasQuoteReceipts())
         }
+        .onChange(of: atlas.loaded) { _, loaded in
+            if loaded { atlas.refreshReplyCounts(state) }
+        }
         .onChange(of: atlas.revision) { _, _ in
             atlas.startPreviewIfNeeded(state)
             atlas.refreshReplyCounts(state)
@@ -98,7 +101,10 @@ struct RootView: View {
             if opened { atlas.reconcileReplyStages(state); atlas.refreshReplyCounts(state, force: true) }
             else { atlas.stopReplyCheck() }
         }
-        .onChange(of: state.accounts.map(\.id)) { _, _ in atlas.prepareProductionIntake(state) }
+        .onChange(of: state.accounts.map(\.id)) { _, _ in
+            atlas.prepareProductionIntake(state)
+            atlas.refreshReplyCounts(state, force: true)
+        }
         .onChange(of: state.atlasCandidates.map(\.key)) { _, _ in atlas.automaticallyFile(state) }
         .onChange(of: state.detail?.message.key) { _, _ in atlas.inspector = false }
         .environmentObject(state)

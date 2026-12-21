@@ -55,4 +55,25 @@ func runAtlasReplyCountTests(_ check: (Bool, String) -> Void) {
         .init(account: "a", date: sent, identifiers: ["recent:duplicate"], sourceKeys: ["old"])
     ], in: DateInterval(start: earlier, end: day.end), through: sent)
     check(copies.count == 1 && copies.first?.date == earlier, "a duplicate seen across midnight cannot create a second reply")
+    let startup = AtlasReplyMetricLabels(replyCount: nil, inquiries: 0, followups: 0, checking: true, partial: false)
+    check(startup.replies == "统计中" && startup.inquiries == "统计中" && startup.followups == "统计中",
+          "startup does not show blank reply cards or pretend follow-ups are zero")
+    let progressive = AtlasReplyMetricLabels(replyCount: 4, inquiries: 2, followups: 1, checking: true, partial: true)
+    check(progressive.replies == "≥4" && progressive.inquiries == "2" && progressive.followups == "≥1",
+          "confirmed replies and follow-ups are visible while other accounts are still checking")
+    let failed = AtlasReplyMetricLabels(replyCount: 0, inquiries: 0, followups: 2, checking: false, partial: true)
+    check(failed.replies == "待核对" && failed.inquiries == "待核对" && failed.followups == "≥2",
+          "partial failure does not imply zero and does not hide known follow-up tasks")
+    let complete = AtlasReplyMetricLabels(replyCount: 0, inquiries: 0, followups: 0, checking: false, partial: false)
+    check(complete.replies == "0" && complete.inquiries == "0" && complete.followups == "0",
+          "fully checked empty results are explicit zeroes")
+    let earlierRefresh = AtlasReplySnapshot(day: day, replies: unique, checkedAccounts: ["a"],
+                                            expectedAccounts: ["a", "b"], buckets: buckets)
+    let newPartial = AtlasReplySnapshot(day: day, replies: [], checkedAccounts: [],
+                                       expectedAccounts: ["a", "b"], buckets: .init())
+    let resetDay = AtlasReplySnapshot(day: DateInterval(start: day.end, duration: 86400), replies: [], checkedAccounts: [],
+                                      expectedAccounts: ["a", "b"], buckets: .init())
+    check(!newPartial.shouldPublish(over: earlierRefresh) && newPartial.shouldPublish(over: nil) &&
+            resetDay.shouldPublish(over: earlierRefresh), "refresh retains known counts but never carries yesterday's numbers forward")
+
 }

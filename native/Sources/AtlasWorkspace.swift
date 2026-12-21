@@ -33,28 +33,43 @@ final class AtlasWorkspace: ObservableObject {
     private var replyCheck: Task<Void, Never>?
     private var replyCheckID = UUID()
     private var lastReplyCheck: Date?
+    private var replyCheckQueued = false
 
     func refreshReplyCounts(_ mail: AppState, force: Bool = false) {
         guard opened, loaded, !mail.fixture else { return }
         let now = Date()
-        if !force, let lastReplyCheck, now.timeIntervalSince(lastReplyCheck) < 300 { return }
-        if !force, checkingReplies { return }
-        replyCheck?.cancel()
+        if checkingReplies {
+            if force { replyCheckQueued = true }
+            return
+        }
+        if !force, let lastReplyCheck, Calendar.current.isDate(lastReplyCheck, inSameDayAs: now),
+           now.timeIntervalSince(lastReplyCheck) < 300 { return }
         let id = UUID()
         replyCheckID = id
         checkingReplies = true
         lastReplyCheck = now
         let links = data.links
         replyCheck = Task { @MainActor [weak self] in
-            let snapshot = await mail.atlasScanTodayReplies(now: now, links: links)
-            guard let self, self.replyCheckID == id else { return }
+            let snapshot = await mail.atlasScanTodayReplies(now: now, links: links) { [weak self] update in
+                guard let self, self.replyCheckID == id, !Task.isCancelled else { return }
+                if update.shouldPublish(over: self.replySnapshot) { self.replySnapshot = update }
+            }
+            guard let self, self.replyCheckID == id, !Task.isCancelled else { return }
+            self.replySnapshot = snapshot
             self.checkingReplies = false
-            if !Task.isCancelled { self.replySnapshot = snapshot }
+            self.replyCheck = nil
+            if self.replyCheckQueued {
+                self.replyCheckQueued = false
+                self.refreshReplyCounts(mail, force: true)
+            }
         }
     }
 
     func stopReplyCheck() {
+        if checkingReplies { lastReplyCheck = nil }
         replyCheck?.cancel()
+        replyCheck = nil
+        replyCheckQueued = false
         replyCheckID = UUID()
         checkingReplies = false
     }
@@ -972,25 +987,24 @@ struct AtlasDashboard: View {
         } ?? []
         let partial = snapshot.map { !expected.isSubset(of: $0.checkedAccounts) } ?? false
         let replyCount = snapshot?.replies.filter { account.isEmpty || $0.account == account }.count
-        let replyValue = replyCount.map { (partial ? "≥" : "") + $0.formatted() } ?? "—"
         let inquiryCount = ids.intersection(firstRepliesToday).count
-        let inquiryValue = snapshot == nil ? "—" : inquiryCount.formatted()
         let dueIDs = Set(crm.data.followups.filter { ids.contains($0.inquiry) && followupDueToday($0) }.map(\.inquiry))
         let followupCount = ids.intersection(followupRepliesToday).union(dueIDs).count
-        let followupValue = (partial ? "≥" : "") + followupCount.formatted()
-        let explanation = crm.checkingReplies ? "正在核对已发送邮件" :
-            (partial ? "部分邮箱尚未核对完成，显示已确认的下限" : "按已发送回信去重，不含普通发信和收到的邮件")
+        let labels = AtlasReplyMetricLabels(replyCount: replyCount, inquiries: inquiryCount, followups: followupCount,
+                                            checking: crm.checkingReplies, partial: partial)
+        let explanation = crm.checkingReplies ? "正在核对已发送邮件；先显示已确认的封数" :
+            (partial ? "部分邮箱未能完整核对；可点此重试" : "按已发送回信去重，不含普通发信和收到的邮件")
         return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: columns), spacing: 14) {
             metric("全部询盘", count: base.count, icon: "tray", color: atlasAccent, dates: base.map(\.created)) { crm.page = .inquiries; category = "全部询盘"; stage = nil }
             metric("新询盘", count: base.filter { $0.stage == .fresh }.count, icon: "sparkle", color: .blue, dates: base.filter { $0.stage == .fresh }.map(\.created)) { crm.page = .inquiries; category = "新询盘"; stage = nil }
-            metric("今日回信封数", count: replyCount ?? 0, icon: "arrowshape.turn.up.left", color: Palette.mint, value: replyValue, note: explanation) {
-                crm.refreshReplyCounts(mail, force: true)
+            metric("今日回信封数", count: replyCount ?? 0, icon: "arrowshape.turn.up.left", color: Palette.mint, value: labels.replies, note: explanation) {
+                if !crm.checkingReplies { crm.refreshReplyCounts(mail, force: true) }
             }
-            metric("今日首回询盘", count: inquiryCount, icon: "tray.full", color: Palette.mint, value: inquiryValue,
+            metric("今日首回询盘", count: inquiryCount, icon: "tray.full", color: Palette.mint, value: labels.inquiries,
                    note: "按已核对的已发送记录判断首回。历史邮件不全时，可能还有尚未识别的此前回复。") {
                 crm.page = .inquiries; category = "今日首回询盘"; stage = nil
             }
-            metric("今日跟进", count: followupCount, icon: "calendar", color: atlasAmber, value: followupValue,
+            metric("今日跟进", count: followupCount, icon: "calendar", color: atlasAmber, value: labels.followups,
                    note: "今天到期的待办和今天再次回信的询盘，按询盘去重。") { crm.page = .followups }
             metric("已报价", count: base.filter { $0.stage == .quoted }.count, icon: "doc.text", color: AtlasVisual.violet, dates: crm.data.quotes.filter { ids.contains($0.inquiry) }.compactMap(\.sentAt)) { crm.page = .inquiries; category = "已报价"; stage = nil }
         }
