@@ -3,6 +3,7 @@ import Foundation
 @MainActor func runMailListCountryTests(_ require: (Bool, String) -> Void) async {
     require(MailIPDatabase.countryName("美国 加利福尼亚州") == "美国", "country tag omits province and company")
     require(MailIPDatabase.countryName("塞尔维亚") == "塞尔维亚", "Serbia country label retained")
+    require(MailIPDatabase.countryName("巴勒斯坦") == "巴勒斯坦" && AtlasCountryBadge.flag("巴勒斯坦") == "🇵🇸", "short QQWry country alias retains the correct flag")
     require(MailIPDatabase.countryName("印度尼西亚 雅加达") == "印度尼西亚", "longer country name is not mistaken for India")
     require(MailIPDatabase.countryName("江苏省苏州市") == "中国", "mainland province-only database rows normalize to country")
     require(MailIPDatabase.countryName("美国/加拿大") == nil && MailIPDatabase.countryName("未知归属") == nil, "ambiguous or unknown region does not invent a country")

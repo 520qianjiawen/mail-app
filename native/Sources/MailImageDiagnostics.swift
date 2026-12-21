@@ -77,7 +77,7 @@ enum MailImageDiagnostics {
     }
     static func summary(_ value: Inventory, inlineCount: Int, remoteAllowed: Bool) -> String {
         var text = """
-        Mail Lite 图片诊断
+        Atlas Mail 图片诊断
         正文图片：\(value.images)
         内嵌引用：\(value.embedded)；匹配：\(value.matched)；未匹配：\(value.unresolved)
         服务器内嵌附件：\(inlineCount)

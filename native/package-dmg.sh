@@ -5,8 +5,8 @@ project_root="$(dirname "$native_root")"
 python="${MAIL_LITE_PYTHON:-python3}"
 source "$native_root/release-version.sh"
 native_version="$(mail_release_version "$project_root")"
-native_app="$project_root/dist/$native_version/Mail Lite.app"
-native_dmg="$project_root/dist/Mail-Lite-$native_version-arm64.dmg"
+native_app="$project_root/dist/$native_version/Atlas Mail.app"
+native_dmg="$project_root/dist/Atlas-Mail-$native_version-arm64.dmg"
 mail_verify_bundle_version "$native_app" "$native_version"
 codesign --verify --deep --strict "$native_app"
 native_stage="$(mktemp -d "$project_root/dist/native-dmg.XXXXXX")"
@@ -17,8 +17,8 @@ cleanup_stage() {
   # Disk-image and payload copies must not leave duplicate app-search entries.
   local launch_register='/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister'
   if [[ -x "$launch_register" ]]; then
-    "$launch_register" -u "$native_payload/Mail Lite.app" >/dev/null 2>&1 || true
-    "$launch_register" -u "$native_mount/Mail Lite.app" >/dev/null 2>&1 || true
+    "$launch_register" -u "$native_payload/Atlas Mail.app" >/dev/null 2>&1 || true
+    "$launch_register" -u "$native_mount/Atlas Mail.app" >/dev/null 2>&1 || true
   fi
   if [[ "$native_mounted" == "1" ]]; then
     hdiutil detach "$native_mount" >/dev/null || { echo "Retained mounted staging directory: $native_stage" >&2; return; }
@@ -31,8 +31,8 @@ cleanup_stage() {
 }
 trap cleanup_stage EXIT
 mkdir -p "$native_payload/.background" "$native_mount"
-ditto "$native_app" "$native_payload/Mail Lite.app"
-mail_verify_bundle_version "$native_payload/Mail Lite.app" "$native_version"
+ditto "$native_app" "$native_payload/Atlas Mail.app"
+mail_verify_bundle_version "$native_payload/Atlas Mail.app" "$native_version"
 ln -s /Applications "$native_payload/Applications"
 "$python" - "$native_payload/.background/install.png" "$native_version" <<'PY'
 from PIL import Image, ImageDraw, ImageFont
@@ -41,17 +41,17 @@ image = Image.new('RGB', (1280, 800), '#f7f9fd')
 draw = ImageDraw.Draw(image)
 heading = ImageFont.load_default(size=38)
 footer = ImageFont.load_default(size=23)
-draw.text((640, 90), 'Drag Mail Lite to Applications', font=heading, fill='#24324b', anchor='mm')
+draw.text((640, 90), 'Drag Atlas Mail to Applications', font=heading, fill='#24324b', anchor='mm')
 draw.line((572, 360, 694, 360), fill='#6277e7', width=12)
 draw.polygon([(674, 338), (704, 360), (674, 382)], fill='#6277e7')
-draw.text((640, 714), 'Mail Lite ' + sys.argv[2] + '  |  macOS 14+  |  Apple Silicon', font=footer, fill='#79869b', anchor='mm')
+draw.text((640, 714), 'Atlas Mail ' + sys.argv[2] + '  |  macOS 14+  |  Apple Silicon', font=footer, fill='#79869b', anchor='mm')
 # Finder icon-view background coordinates are logical points.
 image.resize((640, 400), Image.Resampling.LANCZOS).save(sys.argv[1])
 PY
-hdiutil create -volname 'Mail Lite' -srcfolder "$native_payload" -format UDRW "$native_stage/installer-rw.dmg" >/dev/null
+hdiutil create -volname 'Atlas Mail' -srcfolder "$native_payload" -format UDRW "$native_stage/installer-rw.dmg" >/dev/null
 hdiutil attach "$native_stage/installer-rw.dmg" -noverify -nobrowse -mountpoint "$native_mount" >/dev/null
 native_mounted=1
-mail_verify_bundle_version "$native_mount/Mail Lite.app" "$native_version"
+mail_verify_bundle_version "$native_mount/Atlas Mail.app" "$native_version"
 # Finder layout is optional. The default packaging path also works while the
 # desktop is locked and never requires GUI scripting.
 if [[ "${MAIL_LITE_FINDER_LAYOUT:-0}" == "1" ]]; then
@@ -71,9 +71,9 @@ on run argv
     set icon size of layoutOptions to 112
     set text size of layoutOptions to 13
     set background picture of layoutOptions to file ".background:install.png" of installerFolder
-    set position of item "Mail Lite.app" of installerFolder to {170, 180}
+    set position of item "Atlas Mail.app" of installerFolder to {170, 180}
     set position of item "Applications" of installerFolder to {470, 180}
-    set extension hidden of item "Mail Lite.app" of installerFolder to true
+    set extension hidden of item "Atlas Mail.app" of installerFolder to true
     update installerFolder without registering applications
     delay 1
     close installerWindow

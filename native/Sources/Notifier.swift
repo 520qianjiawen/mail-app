@@ -52,7 +52,7 @@ import UserNotifications
             if items.count > 3 {
                 let content = UNMutableNotificationContent()
                 content.title = "还有 \(items.count - 3) 封新邮件"
-                content.body = "打开 Mail Lite 查看所有收件箱"
+                content.body = "打开 Atlas Mail 查看所有收件箱"
                 try? await center.add(UNNotificationRequest(identifier: "mail-more-\(UUID().uuidString)", content: content, trigger: nil))
             }
         }
@@ -61,7 +61,7 @@ import UserNotifications
     func sendTestNotification(sound: Bool) async -> Bool {
         guard await checkAuthorization() else { return false }
         let content = UNMutableNotificationContent()
-        content.title = "Mail Lite 通知已就绪"
+        content.title = "Atlas Mail 通知已就绪"
         content.body = "收到新邮件时将在此显示提醒。"
         if sound { content.sound = .default }
         let request = UNNotificationRequest(identifier: "mail-test-\(UUID().uuidString)", content: content, trigger: nil)

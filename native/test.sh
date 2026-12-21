@@ -90,6 +90,7 @@ xcrun swiftc -swift-version 5 -O -D MAIL_LITE_TESTS -target arm64-apple-macosx14
   -o "$native_test_dir/self-tests"
 "$native_test_dir/self-tests" --self-test
 "$native_test_dir/self-tests" --smtp-test
+"$native_test_dir/self-tests" --atlas-test
 
 # These modes exercise AppKit/WebKit fixture workflows and may require a
 # graphical macOS session. They reuse the same binary, without real mailboxes.

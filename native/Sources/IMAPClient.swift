@@ -227,7 +227,8 @@ final class IMAPConnection {
         }
         // Send IMAP ID (RFC 2971) — required by NetEase 163/126/Yeah mailboxes
         if capabilities.contains("ID") {
-            _ = try? await command("ID (\"name\" \"Mail Lite\" \"version\" \"0.4.86\" \"vendor\" \"Mail Lite\")")
+            let ver = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.5.13"
+            _ = try? await command("ID (\"name\" \"Atlas Mail\" \"version\" \"\(ver)\" \"vendor\" \"Atlas Mail\")")
         }
     }
 

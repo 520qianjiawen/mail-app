@@ -15,12 +15,12 @@ import ImageIO
     private var listener: NWListener?
     private let tempAttachments = MCPAttachmentStore()
     private var attachmentCleanup: Timer?
-    private let queue = DispatchQueue(label: "com.maillite.mcp.server", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "com.atlasmail.mcp.server", qos: .userInitiated)
 
     static let supportedProtocolVersions = ["2025-06-18", "2025-03-26", "2024-11-05"]
-    static let serverName = "mail-lite"
+    static let serverName = "atlas-mail"
     static let serverVersion: String = {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.4.97"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.5.11"
     }()
     nonisolated static let loopbackHost = [127, 0, 0, 1].map(String.init).joined(separator: ".")
 
@@ -347,7 +347,7 @@ import ImageIO
                     "name": Self.serverName,
                     "version": Self.serverVersion
                 ],
-                "instructions": "Mail Lite local MCP server. Use list_accounts first to discover connected email accounts, then list_messages or search_messages, get_message / get_thread to read full email content, and get_attachment to inspect attachments or inline images (returns native MCP image blocks for images, extracted text for PDF/text files, and optional temporary paths when explicitly requested). Sending emails directly is disabled; use create_draft to save a draft for user review."
+                "instructions": "Atlas Mail local MCP server. Use list_accounts first to discover connected email accounts, then list_messages or search_messages, get_message / get_thread to read full email content, and get_attachment to inspect attachments or inline images (returns native MCP image blocks for images, extracted text for PDF/text files, and optional temporary paths when explicitly requested). Sending emails directly is disabled; use create_draft to save a draft for user review."
             ]
             return hasID ? Self.rpcResult(id: id, result: result) : nil
 
@@ -380,7 +380,7 @@ import ImageIO
         var tools: [[String: Any]] = [
             toolSchema(
                 name: "list_accounts",
-                description: "List all email accounts configured in Mail Lite, including account IDs, email addresses, connection status, and unread counts.",
+                description: "List all email accounts configured in Atlas Mail, including account IDs, email addresses, connection status, and unread counts.",
                 properties: [:],
                 required: []
             ),
@@ -402,7 +402,7 @@ import ImageIO
             ),
             toolSchema(
                 name: "list_messages",
-                description: "List recent emails from Mail Lite's synchronized store with optional filtering by account, folder, unread status, flagged status, or attachments.",
+                description: "List recent emails from Atlas Mail's synchronized store with optional filtering by account, folder, unread status, flagged status, or attachments.",
                 properties: [
                     "account_id": ["type": "string", "description": "Optional account ID or email address."],
                     "folder": ["type": "string", "description": "Optional folder ID, system name (Inbox, Sent, Drafts, Trash, Spam), or folder title."],
@@ -461,7 +461,7 @@ import ImageIO
         if state.preferences.value.mcpAllowDrafts {
             tools.append(toolSchema(
                 name: "create_draft",
-                description: "Save a new email draft locally in Mail Lite for user review. Never sends email automatically.",
+                description: "Save a new email draft locally in Atlas Mail for user review. Never sends email automatically.",
                 properties: [
                     "account_id": ["type": "string", "description": "Optional account ID or email address to draft from (defaults to first account)."],
                     "to": ["type": "string", "description": "Recipient email address(es), comma-separated."],
@@ -469,7 +469,7 @@ import ImageIO
                     "bcc": ["type": "string", "description": "Optional BCC email address(es), comma-separated."],
                     "subject": ["type": "string", "description": "Email subject line."],
                     "body": ["type": "string", "description": "Plain text email body."],
-                    "open_window": ["type": "boolean", "description": "If true, open the draft composer window in Mail Lite (default false)."]
+                    "open_window": ["type": "boolean", "description": "If true, open the draft composer window in Atlas Mail (default false)."]
                 ],
                 required: ["to", "subject", "body"]
             ))
@@ -583,22 +583,22 @@ import ImageIO
             return await handleGetAttachment(args)
         case "create_draft":
             guard state.preferences.value.mcpAllowDrafts else {
-                return toolError("Draft creation is disabled in Mail Lite Settings -> MCP.")
+                return toolError("Draft creation is disabled in Atlas Mail Settings -> MCP.")
             }
             return handleCreateDraft(args)
         case "mark_read":
             guard state.preferences.value.mcpAllowMutations else {
-                return toolError("Message mutations are disabled in Mail Lite Settings -> MCP.")
+                return toolError("Message mutations are disabled in Atlas Mail Settings -> MCP.")
             }
             return await handleMarkRead(args)
         case "archive_message":
             guard state.preferences.value.mcpAllowMutations else {
-                return toolError("Message mutations are disabled in Mail Lite Settings -> MCP.")
+                return toolError("Message mutations are disabled in Atlas Mail Settings -> MCP.")
             }
             return await handleArchiveMessage(args)
         case "set_label":
             guard state.preferences.value.mcpAllowMutations else {
-                return toolError("Message mutations are disabled in Mail Lite Settings -> MCP.")
+                return toolError("Message mutations are disabled in Atlas Mail Settings -> MCP.")
             }
             return await handleSetLabel(args)
         default:
@@ -1156,7 +1156,7 @@ import ImageIO
         let targetID = resolveAccountID(args["account_id"] as? String) ?? state.accounts.first?.id
         guard let accountID = targetID,
               let account = state.accounts.first(where: { $0.id == accountID }) else {
-            return toolError("No email account is configured in Mail Lite.")
+            return toolError("No email account is configured in Atlas Mail.")
         }
         let from = state.sessions[accountID]?.addresses.first ?? state.email(for: accountID)
         var draft = MailDraft(
@@ -1184,7 +1184,7 @@ import ImageIO
                 "from": from,
                 "to": to,
                 "subject": subject,
-                "note": "Draft saved locally in Mail Lite. Emails are never sent automatically by MCP."
+                "note": "Draft saved locally in Atlas Mail. Emails are never sent automatically by MCP."
             ])
         } catch {
             return toolError("Failed to save draft: \(error.localizedDescription)")
@@ -1236,9 +1236,9 @@ import ImageIO
     }
 }
 
-/// Stdio-to-HTTP bridge invoked when Mail Lite is launched with `--mcp-stdio`.
+/// Stdio-to-HTTP bridge invoked when Atlas Mail is launched with `--mcp-stdio`.
 /// Allows stdio-based MCP clients (Claude Desktop, Gemini CLI, Cursor, etc.) to
-/// talk directly to the running Mail Lite GUI app without any external runtime.
+/// talk directly to the running Atlas Mail GUI app without any external runtime.
 enum MailMCPStdioBridge {
     static func runIfRequested() -> Bool {
         guard CommandLine.arguments.contains("--mcp-stdio") else { return false }
@@ -1249,7 +1249,8 @@ enum MailMCPStdioBridge {
     private static func run() {
         let prefs = PreferenceFile().value
         var port = prefs.mcpPort
-        let token = ProcessInfo.processInfo.environment["MAIL_LITE_MCP_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let env = ProcessInfo.processInfo.environment
+        let token = (env["ATLAS_MAIL_MCP_TOKEN"] ?? env["MAIL_LITE_MCP_TOKEN"])?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
         let args = CommandLine.arguments
         if let idx = args.firstIndex(of: "--port"), idx + 1 < args.count, let parsed = Int(args[idx + 1]), (1024...65535).contains(parsed) {
@@ -1359,7 +1360,7 @@ enum MailMCPStdioBridge {
             let err = MailMCPServer.rpcError(
                 id: reqID,
                 code: -32000,
-                message: "Cannot connect to Mail Lite local MCP server (\(transportError.localizedDescription)). Please make sure Mail Lite is running and MCP is enabled in Settings -> MCP."
+                message: "Cannot connect to Atlas Mail local MCP server (\(transportError.localizedDescription)). Please make sure Atlas Mail is running and MCP is enabled in Settings -> MCP."
             )
             return MailMCPServer.jsonBytes(err)
         }
@@ -1372,7 +1373,7 @@ enum MailMCPStdioBridge {
             let err = MailMCPServer.rpcError(
                 id: reqID,
                 code: -32001,
-                message: "Unauthorized: MCP access token mismatch. Check Settings -> MCP in Mail Lite."
+                message: "Unauthorized: MCP access token mismatch. Check Settings -> MCP in Atlas Mail."
             )
             return MailMCPServer.jsonBytes(err)
         }
@@ -1385,7 +1386,7 @@ enum MailMCPStdioBridge {
         let err = MailMCPServer.rpcError(
             id: reqID,
             code: -32603,
-            message: "Mail Lite MCP server returned HTTP \(statusCode)."
+            message: "Atlas Mail MCP server returned HTTP \(statusCode)."
         )
         return MailMCPServer.jsonBytes(err)
     }

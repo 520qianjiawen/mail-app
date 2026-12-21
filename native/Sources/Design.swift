@@ -1,7 +1,7 @@
 import SwiftUI
 import AppKit
 
-/// Visual language for Mail Lite 0.4 "Aurora": airy spacing, soft surfaces,
+/// Shared visual language for Mail Lite: airy spacing, soft surfaces,
 /// one accent, deterministic avatar colors, no chrome noise.
 enum Palette {
     // Use a lighter foreground accent in dark mode, but keep white-on-purple
@@ -13,7 +13,7 @@ enum Palette {
         return NSColor(srgbRed: 89.0 / 255, green: 73.0 / 255, blue: 136.0 / 255, alpha: 1)
     })
     static let brandFill = label("#594988")
-    private static let accentDeep = label("#343064")
+    static let accentDeep = label("#343064")
     static let mint = Color(red: 0.16, green: 0.71, blue: 0.55)
     static let amber = Color(red: 0.95, green: 0.62, blue: 0.16)
     static let orange = Color(red: 0.96, green: 0.55, blue: 0.26)
@@ -62,6 +62,28 @@ enum MailFolderPalette {
     static let spam = Color(red: 0.96, green: 0.62, blue: 0.04)        // #F59E0B Amber
     static let outbox = Color(red: 0.96, green: 0.55, blue: 0.16)      // #F58C29 Orange
     static let attachments = Color(red: 0.22, green: 0.62, blue: 0.83) // #389ED4 Light Blue
+}
+
+
+/// The same bundled mark in the inbox, CRM, and document editors.
+struct AtlasMailMark: View {
+    var size: CGFloat = 24
+    private static let brandImage = Bundle.main.url(forResource: "MailLiteBrand", withExtension: "png")
+        .flatMap { NSImage(contentsOf: $0) }
+
+    var body: some View {
+        Group {
+            if let image = Self.brandImage {
+                Image(nsImage: image).resizable().interpolation(.high).scaledToFit()
+            } else {
+                Image(systemName: "envelope.fill")
+                    .font(.system(size: size * 0.5, weight: .semibold))
+                    .foregroundStyle(Palette.accent)
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
 }
 
 enum Metrics {

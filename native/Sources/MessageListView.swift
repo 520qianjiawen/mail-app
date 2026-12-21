@@ -628,6 +628,7 @@ struct MessageListView: View {
 // MARK: - Message row
 
 struct MessageRow: View {
+    @Environment(\.atlasStages) private var atlasStages
     @State private var sourceCountry: String?
     let message: MailMessage
     let account: MailAccount?
@@ -702,6 +703,7 @@ struct MessageRow: View {
                         .foregroundStyle(message.unread ? Color.primary : Palette.secondaryText)
                         .lineLimit(1)
                     Spacer(minLength: 4)
+                    if let phase = atlasStages[message.key] { AtlasStageBadge(stage: phase) }
                     MailTrackingMessageBadge(message: message)
                     if message.attachment {
                         Image(systemName: "paperclip").font(.system(size: 9.5)).foregroundStyle(Palette.tertiaryText)

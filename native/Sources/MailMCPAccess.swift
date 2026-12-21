@@ -35,7 +35,7 @@ enum MailMCPAccess {
 }
 
 struct MCPAttachmentStore {
-    var root = FileManager.default.temporaryDirectory.appendingPathComponent("mail-lite-mcp-private-v1", isDirectory: true)
+    var root = FileManager.default.temporaryDirectory.appendingPathComponent("atlas-mail-mcp-private-v1", isDirectory: true)
     var limit = 10
     var maxBytes = 25 * 1024 * 1024
     var ttl: TimeInterval = 15 * 60

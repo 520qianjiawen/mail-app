@@ -344,6 +344,10 @@ enum ComposeMode: String { case new, reply, replyAll, forward, edit }
 
     func send(schedule: Bool = false, archiveOriginal: Bool = false) {
         guard canSend else { return }
+        if schedule && draft.atlasQuote != nil {
+            status = "报价邮件需要由你直接点击发送，不能定时发送。"
+            return
+        }
         commitPendingRecipients()
         if trackingEnabled && !state.tracking.connected {
             status = "请先配置自己的追踪服务，或关闭邮件追踪后发送。"
@@ -367,6 +371,7 @@ enum ComposeMode: String { case new, reply, replyAll, forward, edit }
             bcc: blind.joined(separator: ","), subject: subject.trimmed)
         captured.cloudDraftIDs = Array(Set((draft.cloudID.map { [$0] } ?? []) + (draft.obsoleteCloudIDs ?? [])))
         captured.draftID = draft.id
+        captured.atlasQuote = draft.atlasQuote
         if mode == .edit, draft.cloudID != nil { captured.serverDraft = draft.source?.message }
         captured.receipt = receipt
         captured.trackingEnabled = trackingEnabled
@@ -377,6 +382,10 @@ enum ComposeMode: String { case new, reply, replyAll, forward, edit }
             captured.replySource = draft.source?.message
             captured.inReplyTo = draft.source?.rfcMessageID
             captured.referencesHeader = draft.source?.rfcReferences
+        }
+        if draft.atlasQuote != nil {
+            captured.inReplyTo = draft.atlasReplyTo
+            captured.referencesHeader = draft.atlasReferences
         }
         captured.archiveAfterSend = archiveOriginal ? draft.source?.message : nil
         captured.scheduledAt = schedule ? (scheduledAt ?? Date().addingTimeInterval(3600)) : nil
@@ -791,6 +800,7 @@ struct ComposeView: View {
     @State private var lightPaper = true
     @State private var signatureImages = true
     @State private var formattingVisible = false
+    @State private var showAIReply = false
     @Environment(\.colorScheme) private var colorScheme
 
     var isInline: Bool = false
@@ -870,6 +880,17 @@ struct ComposeView: View {
         .frame(minWidth: isInline ? nil : 840, minHeight: isInline ? 260 : 600)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .disabled(model.sending || model.syncing)
+        .sheet(isPresented: $showAIReply) {
+            if let source = model.draft.source {
+                AtlasAIReplySheet(state: model.state, source: source) { text in
+                    guard !model.busy, model.draft.accountID == source.message.accountID,
+                          model.draft.source?.message.key == source.message.key else { return false }
+                    let inserted = await model.editor.prependAIReply(text)
+                    if inserted { model.scheduleSave() }
+                    return inserted
+                }
+            }
+        }
         .popover(isPresented: $model.showSchedulePicker) { schedulePopover }
         .onChange(of: signatureImages) { _, value in model.editor.allowsSignatureImages = value }
         .onChange(of: model.priority) { _, _ in model.scheduleSave() }
@@ -922,6 +943,16 @@ struct ComposeView: View {
             .accessibilityIdentifier("compose.formatToggle")
             .help("显示或收起格式工具（⇧⌘T）")
             signatureMenu
+            if (model.mode == .reply || model.mode == .replyAll),
+               model.draft.source?.message.accountID == model.draft.accountID {
+                ViewThatFits(in: .horizontal) {
+                    Button { showAIReply = true } label: { Label("AI 写回复", systemImage: "sparkles") }
+                    Button { showAIReply = true } label: { Image(systemName: "sparkles") }
+                }.buttonStyle(GhostButtonStyle(tint: Palette.accent))
+                    .help("按你的要求，用当前会话撰写回复")
+                    .accessibilityLabel("AI 写回复")
+                    .accessibilityIdentifier("compose.aiReply")
+            }
             Toggle(isOn: Binding(get: { model.trackingEnabled }, set: { model.trackingEnabled = $0; model.scheduleSave() })) {
                 Label("追踪", systemImage: "eye")
             }

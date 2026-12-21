@@ -148,7 +148,7 @@ struct MCPSettingsView: View {
                         .buttonStyle(GhostButtonStyle(tint: Palette.accent))
                         .fixedSize()
                         Button("随机生成") {
-                            let generated = "ml_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+                            let generated = "am_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
                             if let verifier = MailMCPAccess.verifier(for: generated), savePreferences({ $0.mcpTokenVerifier = verifier }) {
                                 tokenText = generated
                                 copiedNotice = "已生成并保存新令牌"
@@ -212,7 +212,7 @@ struct MCPSettingsView: View {
     }
 
     private var executablePath: String {
-        Bundle.main.executablePath ?? "Mail Lite"
+        Bundle.main.executablePath ?? "Atlas Mail"
     }
 
     private var clientHint: String {
@@ -251,7 +251,7 @@ struct MCPSettingsView: View {
         let token = includeSecret ? tokenText : "（令牌未显示）"
         if selectedClient == 2 {
             var lines = [
-                "[mcp_servers.mail-lite]",
+                "[mcp_servers.atlas-mail]",
                 "url = \"\(server.endpointURL)\""
             ]
             if !token.isEmpty {
@@ -264,7 +264,7 @@ struct MCPSettingsView: View {
             entry = [
                 "command": executablePath,
                 "args": ["--mcp-stdio"],
-                "env": ["MAIL_LITE_MCP_TOKEN": token]
+                "env": ["ATLAS_MAIL_MCP_TOKEN": token]
             ]
         } else {
             var httpEntry: [String: Any] = [
@@ -276,7 +276,7 @@ struct MCPSettingsView: View {
             }
             entry = httpEntry
         }
-        let root: [String: Any] = ["mcpServers": ["mail-lite": entry]]
+        let root: [String: Any] = ["mcpServers": ["atlas-mail": entry]]
         guard let data = try? JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys]),
               let text = String(data: data, encoding: .utf8) else {
             return "{}"

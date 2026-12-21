@@ -1,6 +1,16 @@
-# Mail Lite
+# Atlas Mail
 
 原生 macOS Zoho Mail 客户端，基于 Swift、SwiftUI、AppKit 与系统 WebKit 构建（macOS 14+、Apple Silicon），不含 Electron、Node 或 Chromium。
+
+## 公司分析录入
+
+在 Atlas CRM 的询盘详情点击「公司分析录入」，首次在面板中配置兼容 Chat Completions 的 HTTPS API 地址、模型 ID 和 API Key；也可从 Atlas Mail 设置 → AI API 进入；应用内的 AI 功能共用此配置。输入 URL 可以是基础地址（如 `https://api.openai.com/v1`）或完整的 `/chat/completions` 地址。
+
+只有点击「发送资料并分析」才会把界面列出的公司字段及手动提供的证据提交给配置的服务。不发送邮件正文、原始附件或完整邮箱地址，不会批量处理或自动联网调查。核对并编辑分析后点击「录入 CRM」，才会保存分析和补入空字段，不覆盖已有公司资料。API Key 仅保存在本机 macOS 钥匙串，不随 CRM 备份导出。
+
+## AI 写回复
+
+在原有回复或回复全部的写信窗口点「AI 写回复」。输入语言、语气和要点，可展开核对并勾选当前会话最近的收件和已发邮件摘录。只在点击「生成回复」时发送已勾选的摘录、主题和要求；附件和地址栏不会提交。结果可以修改，点击「插入正文」才放到已有正文、签名和引用之前，不会改变收件人或触发发送。它和公司分析共用「设置 → AI API」。
 
 ## 核心特性
 
@@ -22,10 +32,10 @@ npm run package:dmg # 生成安装镜像 DMG (bash native/package-dmg.sh)
 `package.json` 是构建和 DMG 的版本来源。先构建 `.app`，再生成 DMG；打包脚本会拒绝缺失或版本不符的应用包。
 
 构建产物位于：
-- 应用包：`dist/<version>/Mail Lite.app`
-- 安装镜像：`dist/Mail-Lite-<version>-arm64.dmg`
+- 应用包：`dist/<version>/Atlas Mail.app`
+- 安装镜像：`dist/Atlas-Mail-<version>-arm64.dmg`
 
-测试源码与夹具数据已全部隔离在 `native/Tests/` 目录中，仅在执行 `npm test` 时通过独立测试二进制编译运行，不会打包进正式的 `Mail Lite.app`。
+测试源码与夹具数据已全部隔离在 `native/Tests/` 目录中，仅在执行 `npm test` 时通过独立测试二进制编译运行，不会打包进正式的 `Atlas Mail.app`。
 
 ## 发布说明
 

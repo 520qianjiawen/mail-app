@@ -525,7 +525,7 @@ enum MIMECodec {
         lines.append("Date: \(formatDate())")
         lines.append("Message-ID: \(messageID)")
         lines.append("MIME-Version: 1.0")
-        lines.append("User-Agent: Mail Lite")
+        lines.append("User-Agent: Atlas Mail")
         let references = MailAddresses.safeHeaderValue(references)
         if let inReplyTo = MailAddresses.safeHeaderValue(inReplyTo) {
             lines.append("In-Reply-To: \(inReplyTo)")

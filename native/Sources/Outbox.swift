@@ -66,6 +66,16 @@ struct OutboxItem: Codable, Identifiable, Sendable {
     var forwardAttachmentIDs: [String] = []
     // nil identifies jobs saved before attachment manifests were introduced.
     var attachmentManifest: [OutboxAttachment]? = nil
+    var atlasQuote: AtlasQuoteAttachment? = nil
+    var atlasQuoteAttachmentVerified: Bool? = nil
+    var verifiedAtlasQuoteReceipt: AtlasQuoteReceipt? {
+        guard state == "sent", let attachment = atlasQuote, atlasQuoteAttachmentVerified == true,
+              let date = sentAt, let messageID = sentMessageID, !messageID.isEmpty,
+              sentOrigin != nil, sentRemoteID != nil,
+              attachment.matchesEnvelope(to, cc: cc, bcc: bcc, replyByID: replyToMessageID != nil)
+        else { return nil }
+        return .init(attachment: attachment, outboxID: id, accountID: accountID, messageID: messageID, sentAt: date)
+    }
     var receipt: Bool = false
     var trackingEnabled: Bool? = nil
     var priority: Int = 3

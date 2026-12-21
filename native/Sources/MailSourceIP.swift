@@ -154,7 +154,7 @@ struct MailIPDatabase: Sendable {
     private static let countryNames: [String] = {
         let locale = Locale(identifier: "zh_CN")
         let names = Locale.Region.isoRegions.compactMap { locale.localizedString(forRegionCode: $0.identifier) }
-        return Array(Set(names + ["美国", "英国", "俄罗斯", "塞尔维亚", "捷克", "韩国", "朝鲜", "越南", "中国香港", "中国澳门", "香港", "澳门", "台湾"]))
+        return Array(Set(names + ["美国", "英国", "俄罗斯", "塞尔维亚", "巴勒斯坦", "捷克", "韩国", "朝鲜", "越南", "中国香港", "中国澳门", "香港", "澳门", "台湾"]))
             .sorted { $0.count == $1.count ? $0 < $1 : $0.count > $1.count }
     }()
     func location(_ address: String) -> String? {
@@ -162,5 +162,54 @@ struct MailIPDatabase: Sendable {
         let values = [country, area].filter { !$0.isEmpty && $0 != "CZ88.NET" && $0 != "纯真网络" }
         let location = Array(NSOrderedSet(array: values)).compactMap { $0 as? String }.joined(separator: " · ")
         return location.isEmpty ? nil : String(location.prefix(160))
+    }
+}
+
+/// Read-only RIR IPv6 prefix-to-country table (magic "IP6C", 4-byte count, 18-byte records).
+struct MailIPv6CountryDatabase: Sendable {
+    let data: Data
+    let count: Int
+    init?(data: Data) {
+        guard data.count >= 8,
+              data[0] == 0x49, data[1] == 0x50, data[2] == 0x36, data[3] == 0x43 else { return nil }
+        let n = Int(UInt32(data[4]) << 24 | UInt32(data[5]) << 16 | UInt32(data[6]) << 8 | UInt32(data[7]))
+        guard n > 0, data.count == 8 + n * 18 else { return nil }
+        self.data = data
+        self.count = n
+    }
+    private func readUInt64(at offset: Int) -> UInt64 {
+        var value: UInt64 = 0
+        for i in 0..<8 {
+            value = (value << 8) | UInt64(data[offset + i])
+        }
+        return value
+    }
+    func countryCode(_ address: String) -> String? {
+        guard MailSourceIP.publicAddress(address) != nil else { return nil }
+        var ipv6 = in6_addr()
+        guard address.withCString({ inet_pton(AF_INET6, $0, &ipv6) }) == 1 else { return nil }
+        let hi: UInt64 = withUnsafeBytes(of: &ipv6) { raw in
+            var v: UInt64 = 0
+            for i in 0..<8 { v = (v << 8) | UInt64(raw[i]) }
+            return v
+        }
+        var low = 0, high = count
+        while low < high {
+            let mid = (low + high) / 2
+            let offset = 8 + mid * 18
+            let start = readUInt64(at: offset)
+            let end = readUInt64(at: offset + 8)
+            if hi < start { high = mid }
+            else if hi > end { low = mid + 1 }
+            else {
+                let c1 = data[offset + 16], c2 = data[offset + 17]
+                return String(bytes: [c1, c2], encoding: .ascii)
+            }
+        }
+        return nil
+    }
+    func country(_ address: String) -> String? {
+        guard let code = countryCode(address) else { return nil }
+        return Locale(identifier: "zh_CN").localizedString(forRegionCode: code)
     }
 }

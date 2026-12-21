@@ -3,12 +3,18 @@ import AppKit
 
 struct SidebarView: View {
     @ObservedObject var state: AppState
+    @ObservedObject var atlas: AtlasWorkspace
 
     var body: some View {
         VStack(spacing: 0) {
             header
             ScrollView(.vertical, showsIndicators: false) {
                 LazyVStack(alignment: .leading, spacing: 1) {
+                    SectionLabel(text: "Atlas CRM")
+                    SidebarRow(icon: "tray", title: "询盘管理", count: atlas.data.inquiries.filter { !$0.archived }.count,
+                               selected: false, tint: Palette.accent) { atlas.show(.inquiries) }
+                    SidebarRow(icon: "calendar", title: "跟进任务", count: atlas.data.dueTasks(now: Date()).count,
+                               selected: false, tint: Palette.accent) { atlas.show(.followups) }
                     SectionLabel(text: "邮箱")
                     smartRows
                     ForEach(state.accounts) { account in
@@ -31,29 +37,15 @@ struct SidebarView: View {
         .overlay(alignment: .trailing) { Rectangle().fill(Palette.hairline).frame(width: 0.5) }
     }
 
-    private static let brandImage: NSImage? = Bundle.main
-        .url(forResource: "MailLiteBrand", withExtension: "png")
-        .flatMap { NSImage(contentsOf: $0) }
-
-    private var brandIcon: some View {
-        Group {
-            if let image = Self.brandImage {
-                Image(nsImage: image).resizable().interpolation(.high).scaledToFit()
-            } else {
-                Image(systemName: "envelope.fill")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Palette.accent)
-            }
-        }
-        .frame(width: 24, height: 24)
-        .accessibilityHidden(true)
-    }
-
     private var header: some View {
         VStack(spacing: 10) {
             HStack(spacing: 8) {
-                brandIcon
-                Text("Mail Lite").font(.system(size: 13, weight: .semibold))
+                AtlasMailMark()
+                #if ATLAS_PREVIEW
+                Text("Atlas Desk").font(.system(size: 13, weight: .semibold))
+                #else
+                Text("Atlas Mail").font(.system(size: 13, weight: .semibold))
+                #endif
                 Spacer()
                 Button { state.showSettings() } label: {
                     Image(systemName: "gearshape")

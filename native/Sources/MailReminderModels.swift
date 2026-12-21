@@ -44,7 +44,7 @@ enum MailReminderError: LocalizedError {
         case .date: return "请选择未来十年内的有效提醒时间。"
         case .account: return "此邮件的账户已移除。"
         case .disabled: return "请先在设置中启用通知，再设置提醒。"
-        case .permission: return "提醒未保存：请在系统设置中允许 Mail Lite 通知。"
+        case .permission: return "提醒未保存：请在系统设置中允许 Atlas Mail 通知。"
         case .unavailable: return "当前运行环境未启用系统提醒。"
         case .persistence: return "提醒保存失败，请检查本地存储后重试。"
         case .limit: return "本地提醒已达 500 条，请先取消部分提醒。"

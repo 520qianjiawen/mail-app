@@ -20,6 +20,9 @@ struct MailDraft:Codable,Sendable {
     var trackingEnabled:Bool?=nil
     var scheduleType:Int?=nil
     var priority:Int?=nil
+    var atlasQuote: AtlasQuoteAttachment? = nil
+    var atlasReplyTo: String? = nil
+    var atlasReferences: String? = nil
     var managedSignature:SignatureDraftSegment?=nil
     // Optional keys preserve decoding of drafts written before the HTML composer.
     var htmlBody:String?=nil

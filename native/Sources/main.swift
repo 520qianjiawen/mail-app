@@ -18,7 +18,12 @@ import UserNotifications
         }
         buildMenu()
         applyFallbackDockIconIfNeeded()
+        #if ATLAS_PREVIEW
+        state = AppState(fixture: true)
+        state.outboxSendHook = { _ in }
+        #else
         state = AppState(fixture: false)
+        #endif
         state.applySavedAppearance()
         let root = RootView(state: state)
         let host = NSHostingView(rootView: root)
@@ -26,7 +31,11 @@ import UserNotifications
                                                       height: max(680, state.preferences.value.height)),
                                   styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                                   backing: .buffered, defer: false)
-        mainWindow.title = "Mail Lite"
+        #if ATLAS_PREVIEW
+        mainWindow.title = "Atlas Desk"
+        #else
+        mainWindow.title = "Atlas Mail"
+        #endif
         mainWindow.titleVisibility = .hidden
         mainWindow.titlebarAppearsTransparent = true
         mainWindow.isReleasedWhenClosed = false
@@ -74,7 +83,8 @@ import UserNotifications
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
         let reminder = notification.request.content.userInfo[MailReminderPolicy.userInfoKey] != nil
         let isTest = notification.request.identifier.hasPrefix("mail-test-")
-        completionHandler((reminder || isTest) ? [.banner, .sound] : [])
+        let atlas = notification.request.identifier.hasPrefix("atlas-crm-")
+        completionHandler((reminder || isTest || atlas) ? [.banner, .sound] : [])
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
@@ -150,16 +160,16 @@ import UserNotifications
 
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "关于 Mail Lite", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(withTitle: "关于 Atlas Mail", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
         appMenu.addItem(item("设置…", #selector(openSettings), ",", [.command]))
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "隐藏 Mail Lite", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: "隐藏 Atlas Mail", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(withTitle: "隐藏其他", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
             .keyEquivalentModifierMask = [.command, .option]
         appMenu.addItem(withTitle: "显示全部", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "退出 Mail Lite", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "退出 Atlas Mail", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
         main.addItem(appItem)
 
@@ -271,9 +281,9 @@ import UserNotifications
     @objc private func closeReader() { state.closeReader() }
 }
 
-if MailMCPStdioBridge.runIfRequested() {
-    Darwin.exit(0)
-}
+#if !ATLAS_PREVIEW
+if MailMCPStdioBridge.runIfRequested() { Darwin.exit(0) }
+#endif
 
 MainActor.assumeIsolated {
     let app = NSApplication.shared

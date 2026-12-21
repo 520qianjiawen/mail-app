@@ -10,7 +10,7 @@ import UniformTypeIdentifiers
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 860, height: 640),
                           styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         super.init()
-        window.title = "Mail Lite 设置"
+        window.title = "Atlas Mail 设置"
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.contentView = NSHostingView(rootView: SettingsView(state: state, initialSection: section))
@@ -47,7 +47,8 @@ struct SettingsView: View {
         ("签名", "signature"),
         ("快捷键", "command"),
         ("邮件追踪", "eye"),
-        ("MCP", "cpu")
+        ("MCP", "cpu"),
+        ("AI API", "sparkles")
     ]
 
     var body: some View {
@@ -72,6 +73,7 @@ struct SettingsView: View {
                         case 8: shortcutsSection
                         case 9: MailTrackingSettingsView(controller: state.tracking)
                         case 10: MCPSettingsView(state: state)
+                        case 11: AtlasAISettingsPanel()
                         default: accounts
                         }
                     }
@@ -146,7 +148,7 @@ struct SettingsView: View {
             Circle().fill(Palette.mint).frame(width: 6, height: 6)
             Text(state.status).font(.system(size: 11)).foregroundStyle(Palette.secondaryText).lineLimit(1)
             Spacer()
-            Text("Mail Lite \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "开发版")").font(.system(size: 10.5)).foregroundStyle(Palette.tertiaryText)
+            Text("Atlas Mail \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "开发版")").font(.system(size: 10.5)).foregroundStyle(Palette.tertiaryText)
         }
         .padding(.horizontal, 20).padding(.vertical, 9)
     }
@@ -357,7 +359,7 @@ struct SettingsView: View {
                             if enabled {
                                 Task {
                                     let ok = await state.notifier.requestAuthorization()
-                                    notificationNotice = ok ? "系统通知权限已开启" : "请在 macOS「系统设置 → 通知 → Mail Lite」中允许通知"
+                                    notificationNotice = ok ? "系统通知权限已开启" : "请在 macOS「系统设置 → 通知 → Atlas Mail」中允许通知"
                                 }
                             } else {
                                 notificationNotice = nil
@@ -379,14 +381,14 @@ struct SettingsView: View {
                             Button("请求系统通知权限") {
                                 Task {
                                     let ok = await state.notifier.requestAuthorization()
-                                    notificationNotice = ok ? "系统通知权限已开启" : "请在 macOS「系统设置 → 通知 → Mail Lite」中允许通知"
+                                    notificationNotice = ok ? "系统通知权限已开启" : "请在 macOS「系统设置 → 通知 → Atlas Mail」中允许通知"
                                 }
                             }
                             .buttonStyle(GhostButtonStyle())
                             Button("发送测试通知") {
                                 Task {
                                     let ok = await state.notifier.sendTestNotification(sound: state.preferences.value.playSound)
-                                    notificationNotice = ok ? "已发送测试通知" : "系统未授权通知，请在「系统设置 → 通知 → Mail Lite」中开启"
+                                    notificationNotice = ok ? "已发送测试通知" : "系统未授权通知，请在「系统设置 → 通知 → Atlas Mail」中开启"
                                 }
                             }
                             .buttonStyle(GhostButtonStyle(tint: Palette.accent))

@@ -4,6 +4,30 @@ import Foundation
 MainActor.assumeIsolated {
     if CommandLine.arguments.contains("--self-test") || CommandLine.arguments.count == 1 {
         runSelfTests()
+    } else if CommandLine.arguments.contains("--atlas-test") {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+        Task { @MainActor in
+            var checks = 0, failures = 0
+            func atlasCheck(_ passed: Bool, _ label: String) {
+                checks += 1
+                if !passed { failures += 1; print("FAIL [Atlas]: \(label)") }
+            }
+            await runAtlasTests(atlasCheck)
+            do { try await runAtlasCompanyAITests(atlasCheck) } catch { atlasCheck(false, "company analysis checks threw") }
+            do { try runAtlasAIReplyTests(atlasCheck) } catch { atlasCheck(false, "AI reply checks threw") }
+            await runAtlasAIReplyEditorTest(atlasCheck)
+            runAtlasSignatureTests(atlasCheck)
+            runAtlasImportTests(atlasCheck)
+            runAtlasContactMetadataTests(atlasCheck)
+            do { try runAtlasHistoryTests(atlasCheck) } catch { atlasCheck(false, "historical intake threw") }
+            await runAtlasQuoteDeliveryTests(atlasCheck)
+            await runAtlasSettingsTests(atlasCheck)
+            await runAtlasDashboardRenderTests(atlasCheck)
+            print("\(failures == 0 ? "PASS" : "FAIL"): \(checks) isolated Atlas checks (\(failures) failures).")
+            fflush(stdout); exit(failures == 0 ? 0 : 1)
+        }
+        app.run()
     } else if CommandLine.arguments.contains("--smtp-test") {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)

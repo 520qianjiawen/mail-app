@@ -320,6 +320,17 @@ private final class ComposerImageTransport: NSObject, WKURLSchemeHandler, URLSes
         }
         await task.value; _ = await flush(); return result
     }
+    func prependAIReply(_ text: String) async -> Bool {
+        guard editingEnabled, !disposed, failure == nil else { return false }
+        var inserted = false
+        let job = queued { [self] in
+            guard editingEnabled, !disposed, failure == nil else { return }
+            inserted = await evaluate("return window.ml.prependReply(\(Self.json(text)));") as? Bool == true
+        }
+        await job.value
+        if inserted { _ = await flush() }
+        return inserted
+    }
     func insertHTML(_ html: String) { command("insertHTML", SignatureHTML.sanitizeBody(html) ?? "") }
     func setEditingEnabled(_ enabled: Bool) { editingEnabled = enabled; commandScript("document.getElementById('editor').contentEditable = \(enabled ? "'true'" : "'false'");") }
     func focus() { webView.window?.makeFirstResponder(webView); commandScript("window.ml.focus();") }
@@ -415,6 +426,11 @@ private final class ComposerImageTransport: NSObject, WKURLSchemeHandler, URLSes
           else root.querySelectorAll('[data-ml-signature]').forEach(n=>n.removeAttribute('data-ml-signature'));
           ensureBody();imageDisplay();},
         images(value,signatures){remote=value;signatureImages=signatures;imageDisplay()},
+        prependReply(text){if(!root.isContentEditable)return false;const value=document.createElement('div');
+          value.style.cssText='font:12pt Verdana,Arial,sans-serif';for(const [i,line] of text.split('\\n').entries()){
+            if(i)value.append(document.createElement('br'));value.append(document.createTextNode(line))}
+          if(new TextEncoder().encode(authored(root)).length+new TextEncoder().encode(value.outerHTML).length>64000000)return false;
+          root.prepend(value, document.createElement('br'));imageDisplay();changed();return true;},
         focus(){ensureBody();root.focus();const r=document.createRange(),body=[...root.children].find(n=>!n.hasAttribute('data-ml-signature')&&!n.hasAttribute('data-ml-quote'));if(body){const first=body.firstChild;r.setStart(first&&first.nodeType===Node.TEXT_NODE?first:body,0)}else r.setStart(root,0);r.collapse(true);const s=getSelection();s.removeAllRanges();s.addRange(r);remember()},
         snapshot(){if(owner&&!verified())revoked=true;return {html:authored(root),outgoingHTML:'<div style="font:12pt Verdana,Arial,sans-serif;color:#000">'+authored(root,false).replace(/\u200b/g,'')+'</div>',text:(root.innerText||'').replace(/\u200b/g,''),signature:!revoked?owner:null}},
         signature(html,key,identity,reference,beforeQuote,allowInsert){

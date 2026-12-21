@@ -54,6 +54,12 @@ final class RepliedMessageStore: @unchecked Sendable {
         if changed { saveLocked() }
     }
 
+    func isRepliedExactly(key: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return repliedKeys.contains(key)
+    }
+
     func isReplied(key: String, id: String, threadID: String? = nil) -> Bool {
         lock.lock()
         defer { lock.unlock() }

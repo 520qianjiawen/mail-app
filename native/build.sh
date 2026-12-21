@@ -6,22 +6,29 @@ python="${MAIL_LITE_PYTHON:-python3}"
 source "$native_root/release-version.sh"
 native_version="$(mail_release_version "$project_root")"
 native_output="$project_root/dist/$native_version"
-native_app="$native_output/Mail Lite.app"
+native_app="$native_output/Atlas Mail.app"
 mkdir -p "$native_app/Contents/MacOS" "$native_app/Contents/Resources"
 xcrun swiftc -swift-version 5 -O -target arm64-apple-macosx14.0 \
   -framework AppKit -framework WebKit -framework CryptoKit -framework Security -framework ImageIO -framework PDFKit -framework Quartz -framework SwiftUI -framework UserNotifications -framework Network -lsqlite3 \
-  "$native_root"/Sources/*.swift -o "$native_app/Contents/MacOS/Mail Lite"
+  "$native_root"/Sources/*.swift -o "$native_app/Contents/MacOS/Atlas Mail"
+# Existing MCP clients may still invoke the old executable path.
+legacy="$native_app/Contents/MacOS/Mail Lite"
+if [[ -L "$legacy" || -f "$legacy" ]]; then rm -- "$legacy"; fi
+ln -s 'Atlas Mail' "$legacy"
 # Use one icon source so macOS cannot select a stale asset catalog.
 rm -f -- "$native_app/Contents/Resources/Assets.car" "$native_app/Contents/Resources/Mail_macOS.icns"
 cp "$project_root/assets/Mail_macOS.icns" "$native_app/Contents/Resources/MailLite.icns"
 cp "$project_root/assets/logo.png" "$native_app/Contents/Resources/MailLiteBrand.png"
+if [[ -f "$project_root/assets/ipv6-country.bin" ]]; then
+  cp "$project_root/assets/ipv6-country.bin" "$native_app/Contents/Resources/ipv6-country.bin"
+fi
 "$python" - "$native_app" "$native_version" <<'PY'
 import sys, plistlib
 from pathlib import Path
 app, version = Path(sys.argv[1]), sys.argv[2]
 info = {
-    'CFBundleExecutable': 'Mail Lite', 'CFBundleIdentifier': 'local.mail-lite.native',
-    'CFBundleName': 'Mail Lite', 'CFBundleDisplayName': 'Mail Lite', 'CFBundlePackageType': 'APPL',
+    'CFBundleExecutable': 'Atlas Mail', 'CFBundleIdentifier': 'local.mail-lite.native',
+    'CFBundleName': 'Atlas Mail', 'CFBundleDisplayName': 'Atlas Mail', 'CFBundlePackageType': 'APPL',
     'CFBundleShortVersionString': version, 'CFBundleVersion': version,
     'CFBundleIconFile': 'MailLite.icns',
     'LSMinimumSystemVersion': '14.0', 'NSHighResolutionCapable': True,
