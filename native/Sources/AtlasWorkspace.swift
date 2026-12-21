@@ -28,6 +28,37 @@ final class AtlasWorkspace: ObservableObject {
     private(set) var cachedSourceTotalsByAccount: [String: [String: Int]] = [:]
     private(set) var cachedStages: [String: AtlasStage] = [:]
     @Published private(set) var cachedSentRecipients: [String: [String: Date]] = [:]
+    @Published private(set) var replySnapshot: AtlasReplySnapshot?
+    @Published private(set) var checkingReplies = false
+    private var replyCheck: Task<Void, Never>?
+    private var replyCheckID = UUID()
+    private var lastReplyCheck: Date?
+
+    func refreshReplyCounts(_ mail: AppState, force: Bool = false) {
+        guard opened, loaded, !mail.fixture else { return }
+        let now = Date()
+        if !force, let lastReplyCheck, now.timeIntervalSince(lastReplyCheck) < 300 { return }
+        if !force, checkingReplies { return }
+        replyCheck?.cancel()
+        let id = UUID()
+        replyCheckID = id
+        checkingReplies = true
+        lastReplyCheck = now
+        let links = data.links
+        replyCheck = Task { @MainActor [weak self] in
+            let snapshot = await mail.atlasScanTodayReplies(now: now, links: links)
+            guard let self, self.replyCheckID == id else { return }
+            self.checkingReplies = false
+            if !Task.isCancelled { self.replySnapshot = snapshot }
+        }
+    }
+
+    func stopReplyCheck() {
+        replyCheck?.cancel()
+        replyCheckID = UUID()
+        checkingReplies = false
+    }
+
     @Published private(set) var cachedThreadActivity: [UUID: Date] = [:]
     private func rebuildDerivedCaches() {
         let idx = AtlasCRMIndex(data)
@@ -681,13 +712,19 @@ struct AtlasDashboard: View {
         let days = cal.dateComponents([.day], from: cal.startOfDay(for: date), to: cal.startOfDay(for: now)).day ?? 0
         return days >= 7
     }
+    private var todayReplySnapshot: AtlasReplySnapshot? {
+        guard let snapshot = crm.replySnapshot, Calendar.current.isDate(snapshot.day.start, inSameDayAs: now) else { return nil }
+        return snapshot
+    }
+    private var matchedReplies: Set<UUID> { todayReplySnapshot?.inquiryIDs ?? [] }
+
     private var matches: [AtlasInquiry] {
         let view = projection
-        let sentByAccount = (sort == "最久未回" || category == "今日回复") ? crm.cachedSentRecipients : [:]
+        let sentByAccount = sort == "最久未回" ? crm.cachedSentRecipients : [:]
         return scope.filter { row in
             (category == "已归档" ? row.archived : !row.archived) &&
             (category != "新询盘" || row.stage == .fresh) &&
-            (category != "今日回复" || lastReplyDate(for: row, view: view, sentByAccount: sentByAccount).map { Calendar.current.isDate($0, inSameDayAs: now) } == true) &&
+            (category != "今日已回复询盘" || matchedReplies.contains(row.id)) &&
             (category != "已星标" || row.starred) &&
             (category != "已报价" || row.stage == .quoted) &&
             (stage == nil || stage == row.stage) &&
@@ -747,7 +784,7 @@ struct AtlasDashboard: View {
                                 AtlasPipelineCard(counts: visiblePipeline, selected: stage, date: now, source: crm.source) { picked in
                                     category = "全部询盘"; stage = stage == picked ? nil : picked; index = 0
                                 }
-                                metrics(columns: geo.size.width < 1100 ? 2 : 5)
+                                metrics(columns: geo.size.width < 900 ? 2 : geo.size.width < 1450 ? 3 : 6)
                                 filters
                                 if board { kanban } else {
                                     let usedSidebar: CGFloat = sidebar ? effectiveSidebar + 5 : 0
@@ -783,7 +820,7 @@ struct AtlasDashboard: View {
         .onChange(of: mail.accounts.map(\.id)) { _, ids in
             if !account.isEmpty && !ids.contains(account) { account = "" }
         }
-        .onReceive(ticker) { now = $0 }
+        .onReceive(ticker) { now = $0; crm.refreshReplyCounts(mail) }
     }
 
     private var navigation: some View {
@@ -919,22 +956,34 @@ struct AtlasDashboard: View {
     private func metrics(columns: Int) -> some View {
         let base = (crm.page == .statistics ? statisticsScope : scope).filter { !$0.archived }
         let ids = Set(base.map(\.id))
-        let view = projection
-        let sentByAccount = crm.cachedSentRecipients
-        let replyDates = base.compactMap { lastReplyDate(for: $0, view: view, sentByAccount: sentByAccount) }
-        let repliedToday = replyDates.filter { Calendar.current.isDate($0, inSameDayAs: now) }.count
+        let snapshot = todayReplySnapshot
+        let expected = snapshot.map { value in
+            account.isEmpty ? value.expectedAccounts : value.expectedAccounts.intersection([account])
+        } ?? []
+        let partial = snapshot.map { !expected.isSubset(of: $0.checkedAccounts) } ?? false
+        let replyCount = snapshot?.replies.filter { account.isEmpty || $0.account == account }.count
+        let replyValue = replyCount.map { (partial ? "≥" : "") + $0.formatted() } ?? "—"
+        let inquiryCount = base.filter { matchedReplies.contains($0.id) }.count
+        let inquiryValue = snapshot == nil ? "—" : (partial ? "≥" : "") + inquiryCount.formatted()
+        let explanation = crm.checkingReplies ? "正在核对已发送邮件" :
+            (partial ? "部分邮箱尚未核对完成，显示已确认的下限" : "按已发送回信去重，不含普通发信和收到的邮件")
         let today = Set(crm.data.followups.filter {
             !$0.done && ids.contains($0.inquiry) && Calendar.current.isDate($0.due, inSameDayAs: now) && crm.data.inquiry($0.inquiry)?.active == true
         }.map(\.inquiry)).count
         return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: columns), spacing: 14) {
             metric("全部询盘", count: base.count, icon: "tray", color: atlasAccent, dates: base.map(\.created)) { crm.page = .inquiries; category = "全部询盘"; stage = nil }
             metric("新询盘", count: base.filter { $0.stage == .fresh }.count, icon: "sparkle", color: .blue, dates: base.filter { $0.stage == .fresh }.map(\.created)) { crm.page = .inquiries; category = "新询盘"; stage = nil }
-            metric("今日回复", count: repliedToday, icon: "arrowshape.turn.up.left", color: Palette.mint, dates: replyDates) { crm.page = .inquiries; category = "今日回复"; stage = nil }
+            metric("今日回信封数", count: replyCount ?? 0, icon: "arrowshape.turn.up.left", color: Palette.mint, value: replyValue, note: explanation) {
+                crm.refreshReplyCounts(mail, force: true)
+            }
+            metric("今日已回复询盘", count: inquiryCount, icon: "tray.full", color: Palette.mint, value: inquiryValue) {
+                crm.page = .inquiries; category = "今日已回复询盘"; stage = nil
+            }
             metric("今日跟进", count: today, icon: "calendar", color: atlasAmber) { crm.page = .followups }
             metric("已报价", count: base.filter { $0.stage == .quoted }.count, icon: "doc.text", color: AtlasVisual.violet, dates: crm.data.quotes.filter { ids.contains($0.inquiry) }.compactMap(\.sentAt)) { crm.page = .inquiries; category = "已报价"; stage = nil }
         }
     }
-    private func metric(_ name: String, count: Int, icon: String, color: Color, dates: [Date] = [], action: @escaping () -> Void) -> some View {
+    private func metric(_ name: String, count: Int, icon: String, color: Color, dates: [Date] = [], value: String? = nil, note: String? = nil, action: @escaping () -> Void) -> some View {
         let calendar = Calendar.current
         let start = calendar.startOfDay(for: now)
         let recent = dates.filter { $0 <= now }
@@ -953,10 +1002,11 @@ struct AtlasDashboard: View {
                     Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary)
                 }
                 HStack(alignment: .lastTextBaseline, spacing: 3) {
-                    Text(count.formatted()).font(.system(size: 34, weight: .semibold)).monospacedDigit()
+                    Text(value ?? count.formatted()).font(.system(size: 34, weight: .semibold)).monospacedDigit()
                     Spacer(minLength: 0)
                     if enoughHistory { AtlasTrace(values: bins, accent: color) }
                 }
+                if let note { Text(note).font(.caption2).foregroundStyle(.secondary).lineLimit(2) }
             }.padding(14)
                 .frame(maxWidth: .infinity, minHeight: 100, alignment: .leading)
                 .background(surface, in: RoundedRectangle(cornerRadius: Metrics.cardRadius))
@@ -966,7 +1016,7 @@ struct AtlasDashboard: View {
     private var filters: some View {
         VStack(alignment: .leading, spacing: 11) {
             HStack {
-                ForEach(["全部询盘", "新询盘", "今日回复", "已星标", "已报价", "已归档"], id: \.self) { tab in
+                ForEach(["全部询盘", "新询盘", "今日已回复询盘", "已星标", "已报价", "已归档"], id: \.self) { tab in
                     Button(tab) { category = tab; index = 0 }
                         .buttonStyle(.plain).foregroundStyle(category == tab ? atlasAccent : Color.secondary)
                         .accessibilityAddTraits(category == tab ? .isSelected : [])

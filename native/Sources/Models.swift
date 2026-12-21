@@ -100,6 +100,10 @@ struct MailMessage: Codable, Sendable {
     var status2: String? = nil
     // A message UID is stable only within its mailbox generation.
     var imapUIDValidity: UInt32? = nil
+    // Present on header-only IMAP list results; nil means headers were not verified.
+    var imapReplyHeader: String? = nil
+    var imapReferenceHeader: String? = nil
+    var imapMessageID: String? = nil
     var key: String {
         let base = "\(accountID):\(remoteID):\(folderID):\(id)"
         return imapUIDValidity.map { "\(base):imap-\($0)" } ?? base

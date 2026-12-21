@@ -488,7 +488,8 @@ enum IMAPClient {
         password: String,
         start: Int = 1,
         limit: Int = 50,
-        filter: Int = 0
+        filter: Int = 0,
+        sentSince: Date? = nil
     ) async throws -> InboxPage {
         let client = try IMAPConnection(config: config)
         defer { client.close() }
@@ -503,7 +504,15 @@ enum IMAPClient {
         default: searchCriteria = "ALL"
         }
 
-        let searchResp = try await client.command("UID SEARCH \(searchCriteria)")
+        let since: String
+        if let sentSince {
+            let format = DateFormatter()
+            format.locale = Locale(identifier: "en_US_POSIX")
+            format.timeZone = TimeZone(secondsFromGMT: 0)
+            format.dateFormat = "d-MMM-yyyy"
+            since = " SINCE " + format.string(from: sentSince)
+        } else { since = "" }
+        let searchResp = try await client.command("UID SEARCH \(searchCriteria)\(since)")
         let uids = try searchUIDs(searchResp.untaggedLines)
 
         let zeroBasedStart = max(0, start - 1)
@@ -978,6 +987,9 @@ enum IMAPClient {
             )
             message.flag = flagged ? "important" : "flag_not_set"
             message.fromAddress = fromAddress
+            message.imapReplyHeader = headers["in-reply-to"] ?? ""
+            message.imapReferenceHeader = headers["references"] ?? ""
+            message.imapMessageID = headers["message-id"]
             message.status2 = status2
             result.append(message)
         }

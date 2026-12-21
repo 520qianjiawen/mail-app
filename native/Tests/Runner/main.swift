@@ -14,6 +14,7 @@ MainActor.assumeIsolated {
                 if !passed { failures += 1; print("FAIL [Atlas]: \(label)") }
             }
             await runAtlasTests(atlasCheck)
+            runAtlasReplyCountTests(atlasCheck)
             do { try await runAtlasCompanyAITests(atlasCheck) } catch { atlasCheck(false, "company analysis checks threw") }
             do { try runAtlasAIReplyTests(atlasCheck) } catch { atlasCheck(false, "AI reply checks threw") }
             await runAtlasAIReplyEditorTest(atlasCheck)

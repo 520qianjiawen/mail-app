@@ -85,15 +85,18 @@ struct RootView: View {
         }
         .onChange(of: atlas.revision) { _, _ in
             atlas.startPreviewIfNeeded(state)
+            atlas.refreshReplyCounts(state)
             atlas.prepareProductionIntake(state)
             state.useAtlasConfiguration(atlas.data.configuration, linked: Set(atlas.data.links.map(\.key)))
             atlas.reminders.update(atlas.data, enabled: state.preferences.value.notificationsEnabled, fixture: state.fixture)
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("AtlasConfirmedMailReply"))) { event in
             atlas.reconcileReplyStages(state, confirmed: event.object as? String)
+            atlas.refreshReplyCounts(state, force: true)
         }
         .onChange(of: atlas.opened) { _, opened in
-            if opened { atlas.reconcileReplyStages(state) }
+            if opened { atlas.reconcileReplyStages(state); atlas.refreshReplyCounts(state, force: true) }
+            else { atlas.stopReplyCheck() }
         }
         .onChange(of: state.accounts.map(\.id)) { _, _ in atlas.prepareProductionIntake(state) }
         .onChange(of: state.atlasCandidates.map(\.key)) { _, _ in atlas.automaticallyFile(state) }

@@ -4169,6 +4169,141 @@ extension AppState {
         try await web.ready()
         return try await api.detail(message, store: web.store, browser: web.webView)
     }
+    func atlasScanTodayReplies(now: Date, links: [AtlasLink]) async -> AtlasReplySnapshot {
+        let day = Calendar.current.dateInterval(of: .day, for: now)!
+        let currentAccounts = accounts
+        let expected = Set(currentAccounts.map(\.id))
+        var checked = Set<String>()
+        var observed = [AtlasSentReply]()
+        var originals: [String: [String: Set<String>]] = [:]
+        var threads: [String: [String: Set<String>]] = [:]
+        let lifetime = syncLifetime
+
+        func recordOriginal(_ message: MailMessage, _ detail: MailDetail?) {
+            for id in AtlasSentReply.ids(detail?.rfcMessageID ?? message.imapMessageID) {
+                originals[message.accountID, default: [:]][id, default: []].insert(message.key)
+            }
+            if let thread = message.threadID, !thread.isEmpty, thread != "0" {
+                threads[message.accountID, default: [:]][thread, default: []].insert(message.key)
+            }
+        }
+
+        for link in links {
+            if let cached = threadDetails[link.key] ?? messageStore[link.key].flatMap({ cache.detail($0) }),
+               cached.message.key == link.key, cached.message.accountID == link.account {
+                recordOriginal(cached.message, cached)
+            } else if let message = messageStore[link.key], message.accountID == link.account {
+                recordOriginal(message, nil)
+            }
+        }
+
+        var unknownLocalIDs = Set<String>()
+        for item in outboxStore.all() where item.state == "sent" && item.forwardOf == nil {
+            guard expected.contains(item.accountID), let date = item.sentAt, day.contains(date),
+                  item.replySource != nil || item.replyToMessageID != nil || !AtlasSentReply.ids(item.inReplyTo).isEmpty else { continue }
+            var ids: Set<String> = ["local:" + item.id]
+            if let rfc = AtlasSentReply.ids(item.sentMessageID).first { ids.insert("rfc:" + rfc) }
+            else if let remote = item.sentMessageID, !remote.isEmpty { ids.insert("remote:" + remote) }
+            else { unknownLocalIDs.insert(item.accountID) }
+            observed.append(.init(account: item.accountID, date: date, identifiers: ids,
+                                  sourceKeys: Set(item.replySource.map { [$0.key] } ?? []),
+                                  parentIDs: AtlasSentReply.ids(item.inReplyTo), threadID: item.replySource?.threadID))
+        }
+
+        if !fixture {
+            for account in currentAccounts {
+                guard !Task.isCancelled, acceptsLifetimeReply(accountID: account.id, lifetime: lifetime) else { continue }
+                do {
+                    let context = try await mailbox(account)
+                    guard let sent = context.sent else { continue }
+                    var start = 1, complete = false, missingHeaders = false
+                    var generation: UInt32?
+                    var seen = Set<String>()
+                    let credential = account.isIMAPSMTP ? nil : oauthCredential(for: account)
+                    let imapCredentials = account.isIMAPSMTP ? try self.imapCredentials(for: account) : nil
+                    for _ in 0..<12 {
+                        try Task.checkCancellation()
+                        let page: InboxPage
+                        if let (config, secret) = imapCredentials {
+                            page = try await IMAPClient.fetchMessages(account: account, context: context, folder: sent,
+                                                                      config: config, password: secret, start: start,
+                                                                      sentSince: day.start.addingTimeInterval(-172800))
+                        } else {
+                            page = try await atlasHistoryPage(account, context, sent, start: start)
+                        }
+                        guard page.remoteID == context.remoteID, page.folderID == sent.id,
+                              page.messages.allSatisfy({ $0.accountID == account.id && $0.remoteID == context.remoteID &&
+                                                          $0.origin == context.origin && $0.folderID == sent.id }),
+                              acceptsLifetimeReply(accountID: account.id, lifetime: lifetime) else { throw MailFailure.response }
+                        if start == 1 { generation = page.imapUIDValidity }
+                        else if generation != page.imapUIDValidity { throw MailFailure.response }
+                        let messages = page.messages.filter { seen.insert($0.key).inserted }
+                        for message in messages where day.contains(message.date) {
+                            try Task.checkCancellation()
+                            var replyHeader = message.imapReplyHeader
+                            var referenceHeader = message.imapReferenceHeader
+                            var idHeader = message.imapMessageID
+                            if replyHeader == nil {
+                                do {
+                                    let fields: [String: String]
+                                    if let credential { fields = try await api.oauthHeaders(message, credential: credential) }
+                                    else {
+                                        let web = session(account)
+                                        fields = try await api.headers(message, store: web.store, browser: web.webView)
+                                    }
+                                    guard !fields.isEmpty else { throw MailFailure.response }
+                                    replyHeader = fields["in-reply-to"]
+                                    referenceHeader = fields["references"]
+                                    idHeader = fields["message-id"]
+                                } catch { missingHeaders = true; continue }
+                            }
+                            guard !message.subject.trimmingCharacters(in: .whitespacesAndNewlines)
+                                .lowercased().hasPrefix("fwd:") else { continue }
+                            let parents = AtlasSentReply.ids(replyHeader).union(AtlasSentReply.ids(referenceHeader))
+                            guard !parents.isEmpty else { continue }
+                            var ids: Set<String> = ["remote:" + message.id]
+                            ids.formUnion(AtlasSentReply.ids(idHeader).map { "rfc:" + $0 })
+                            observed.append(.init(account: account.id, date: message.date, identifiers: ids,
+                                                  parentIDs: parents, threadID: message.threadID))
+                        }
+                        if !page.more || (!account.isIMAPSMTP && !messages.isEmpty && messages.allSatisfy({ $0.date < day.start })) {
+                            complete = true; break
+                        }
+                        guard page.next > start, !messages.isEmpty else { throw MailFailure.response }
+                        start = page.next
+                    }
+                    if complete && !missingHeaders && !unknownLocalIDs.contains(account.id) { checked.insert(account.id) }
+                } catch {}
+            }
+        }
+        let valid = Set(accounts.map(\.id))
+        var replies = AtlasSentReply.unique(observed.filter { valid.contains($0.account) }, in: day, through: Date())
+        // A legacy transport receipt without any ID may already be in Sent.
+        // Show a lower bound instead of counting an unmatchable pair twice.
+        for account in unknownLocalIDs {
+            let server = replies.filter { $0.account == account && $0.identifiers.contains(where: { $0.hasPrefix("remote:") }) }
+            let unmatched = replies.filter {
+                $0.account == account && $0.identifiers.count == 1 && ($0.identifiers.first?.hasPrefix("local:") == true)
+            }
+            let omit = Set(unmatched.prefix(server.count).flatMap(\.identifiers))
+            replies.removeAll { $0.account == account && !$0.identifiers.isDisjoint(with: omit) }
+        }
+        let linkIDs = Dictionary(grouping: links, by: \.key).mapValues { Set($0.map(\.inquiry)) }
+        var matched = Set<UUID>()
+        for reply in replies {
+            var direct = reply.sourceKeys
+            for parent in reply.parentIDs { direct.formUnion(originals[reply.account]?[parent] ?? []) }
+            var exact = Set(direct.flatMap { linkIDs[$0] ?? [] })
+            if exact.isEmpty, let thread = reply.threadID {
+                let linked = Set((threads[reply.account]?[thread] ?? []).flatMap { linkIDs[$0] ?? [] })
+                if linked.count == 1 { exact = linked }
+            }
+            matched.formUnion(exact)
+        }
+        return .init(day: day, replies: replies, checkedAccounts: checked.intersection(valid),
+                     expectedAccounts: expected.intersection(valid), inquiryIDs: matched)
+    }
+
     func atlasConfirmedReplyKeys(in links: [AtlasLink]) -> Set<String> {
         Set(links.compactMap { link in
             if repliedStore.isRepliedExactly(key: link.key) { return link.key }
