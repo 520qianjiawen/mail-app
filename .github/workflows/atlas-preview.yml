@@ -1,12 +1,12 @@
-name: Atlas Desk Intel preview
+name: Atlas Desk Apple Silicon preview
 on:
   push:
     branches: [atlas-desk-intel-preview]
 permissions:
   contents: read
 jobs:
-  intel-preview:
-    runs-on: macos-15-intel
+  arm64-preview:
+    runs-on: macos-15
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -15,26 +15,25 @@ jobs:
       - name: Test with isolated fixtures
         shell: bash
         run: |
-          test "$(uname -m)" = x86_64
-          sed 's/-target arm64-apple-macosx14.0/-target x86_64-apple-macosx14.0/g' native/test.sh > native/test-intel-ci.sh
-          bash native/test-intel-ci.sh
-      - name: Build and verify the Intel disk image
+          test "$(uname -m)" = arm64
+          bash native/test.sh
+      - name: Build and verify the Apple Silicon disk image
         shell: bash
         run: |
           bash native/build-atlas-preview.sh
           shopt -s nullglob
-          images=(dist/atlas-preview/*-x86_64.dmg)
+          images=(dist/atlas-preview/*-arm64.dmg)
           test "${#images[@]}" = 1
           mkdir -p "$RUNNER_TEMP/atlas-mount"
           hdiutil attach "${images[0]}" -readonly -nobrowse -mountpoint "$RUNNER_TEMP/atlas-mount"
           trap 'hdiutil detach "$RUNNER_TEMP/atlas-mount"' EXIT
           app="$RUNNER_TEMP/atlas-mount/Atlas Desk.app"
-          test "$(lipo -archs "$app/Contents/MacOS/Atlas Desk")" = x86_64
+          test "$(lipo -archs "$app/Contents/MacOS/Atlas Desk")" = arm64
           test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Contents/Info.plist")" = local.mail-lite.atlas-preview
           codesign --verify --deep --strict "$app"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: Atlas-Desk-Intel-DMG
-          path: dist/atlas-preview/*-x86_64.dmg
+          name: Atlas-Desk-Apple-Silicon-DMG
+          path: dist/atlas-preview/*-arm64.dmg
           if-no-files-found: error
           retention-days: 7
