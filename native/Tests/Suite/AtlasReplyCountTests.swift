@@ -23,4 +23,36 @@ func runAtlasReplyCountTests(_ check: (Bool, String) -> Void) {
     check(AtlasSentReply.ids("  <first@example.org>\r\n <second@example.org> body") == ["<first@example.org>", "<second@example.org>"],
           "extract exact message IDs only")
     check(AtlasSentReply.ids("Re: not evidence") == [], "subject or conversation activity is not reply evidence")
+
+    let first = UUID(), existing = UUID(), other = UUID(), ambiguous = UUID()
+    let earlier = start.addingTimeInterval(-3600)
+    let conversation: [AtlasSentReply] = [
+        .init(account: "a", date: sent.addingTimeInterval(60), identifiers: ["second"], parentIDs: ["<first@test>"]),
+        .init(account: "a", date: sent, identifiers: ["rfc:<first@test>"], sourceKeys: ["new"]),
+        .init(account: "a", date: sent, identifiers: ["remote:1"], sourceKeys: ["old"]),
+        .init(account: "a", date: earlier, identifiers: ["history"], sourceKeys: ["old"]),
+        .init(account: "b", date: sent, identifiers: ["remote:1"], sourceKeys: ["other"]),
+        .init(account: "b", date: sent, identifiers: ["invalid"], sourceKeys: ["new"]),
+        .init(account: "a", date: sent, identifiers: ["ambiguous"], threadID: "shared")
+    ]
+    let links: [String: [String: Set<UUID>]] = ["a": ["new": [first], "old": [existing], "ambiguous": [ambiguous]], "b": ["other": [other]]]
+    let buckets = AtlasReplyBuckets.classify(conversation, today: day, links: links, originals: [:],
+                                             threads: ["a": ["shared": ["old", "ambiguous"]]])
+    check(buckets.inquiryIDs(account: "a", followup: false) == [first], "one first reply per inquiry; prior-day replies do not count as first today")
+    check(buckets.inquiryIDs(account: "a", followup: true) == [existing, first], "both next-day follow-ups and a second same-day reply are follow-ups")
+    check(buckets.inquiryIDs(account: "b", followup: false) == [other], "account filter cannot inherit another mailbox's message key")
+    check(buckets.inquiryIDs(account: "", followup: false) == [first, other], "all accounts combine first replies without counting ambiguous thread matches")
+    let crossAccount: [AtlasSentReply] = [
+        .init(account: "a", date: earlier, identifiers: ["1"], sourceKeys: ["old"]),
+        .init(account: "b", date: sent, identifiers: ["1"], parentIDs: ["<old@test>"])
+    ]
+    let cross = AtlasReplyBuckets.classify(crossAccount, today: day, links: ["a": ["old": [existing]], "b": ["other-mail": [existing]]],
+                                          originals: ["b": ["<old@test>": ["other-mail"]]], threads: [:])
+    check(cross.inquiryIDs(account: "b", followup: true) == [existing] && cross.inquiryIDs(account: "a", followup: true).isEmpty,
+          "an inquiry already replied to in another linked mailbox is a follow-up in the sending mailbox")
+    let copies = AtlasSentReply.unique([
+        .init(account: "a", date: earlier, identifiers: ["recent:duplicate"]),
+        .init(account: "a", date: sent, identifiers: ["recent:duplicate"], sourceKeys: ["old"])
+    ], in: DateInterval(start: earlier, end: day.end), through: sent)
+    check(copies.count == 1 && copies.first?.date == earlier, "a duplicate seen across midnight cannot create a second reply")
 }

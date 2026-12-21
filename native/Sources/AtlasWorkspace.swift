@@ -716,7 +716,17 @@ struct AtlasDashboard: View {
         guard let snapshot = crm.replySnapshot, Calendar.current.isDate(snapshot.day.start, inSameDayAs: now) else { return nil }
         return snapshot
     }
-    private var matchedReplies: Set<UUID> { todayReplySnapshot?.inquiryIDs ?? [] }
+    private var firstRepliesToday: Set<UUID> {
+        todayReplySnapshot?.buckets.inquiryIDs(account: account, followup: false) ?? []
+    }
+    private var followupRepliesToday: Set<UUID> {
+        todayReplySnapshot?.buckets.inquiryIDs(account: account, followup: true) ?? []
+    }
+
+    private func followupDueToday(_ task: AtlasFollowup) -> Bool {
+        !task.done && Calendar.current.isDate(task.due, inSameDayAs: now) &&
+            crm.data.inquiry(task.inquiry)?.active == true
+    }
 
     private var matches: [AtlasInquiry] {
         let view = projection
@@ -724,7 +734,7 @@ struct AtlasDashboard: View {
         return scope.filter { row in
             (category == "已归档" ? row.archived : !row.archived) &&
             (category != "新询盘" || row.stage == .fresh) &&
-            (category != "今日已回复询盘" || matchedReplies.contains(row.id)) &&
+            (category != "今日首回询盘" || firstRepliesToday.contains(row.id)) &&
             (category != "已星标" || row.starred) &&
             (category != "已报价" || row.stage == .quoted) &&
             (stage == nil || stage == row.stage) &&
@@ -963,23 +973,25 @@ struct AtlasDashboard: View {
         let partial = snapshot.map { !expected.isSubset(of: $0.checkedAccounts) } ?? false
         let replyCount = snapshot?.replies.filter { account.isEmpty || $0.account == account }.count
         let replyValue = replyCount.map { (partial ? "≥" : "") + $0.formatted() } ?? "—"
-        let inquiryCount = base.filter { matchedReplies.contains($0.id) }.count
-        let inquiryValue = snapshot == nil ? "—" : (partial ? "≥" : "") + inquiryCount.formatted()
+        let inquiryCount = ids.intersection(firstRepliesToday).count
+        let inquiryValue = snapshot == nil ? "—" : inquiryCount.formatted()
+        let dueIDs = Set(crm.data.followups.filter { ids.contains($0.inquiry) && followupDueToday($0) }.map(\.inquiry))
+        let followupCount = ids.intersection(followupRepliesToday).union(dueIDs).count
+        let followupValue = (partial ? "≥" : "") + followupCount.formatted()
         let explanation = crm.checkingReplies ? "正在核对已发送邮件" :
             (partial ? "部分邮箱尚未核对完成，显示已确认的下限" : "按已发送回信去重，不含普通发信和收到的邮件")
-        let today = Set(crm.data.followups.filter {
-            !$0.done && ids.contains($0.inquiry) && Calendar.current.isDate($0.due, inSameDayAs: now) && crm.data.inquiry($0.inquiry)?.active == true
-        }.map(\.inquiry)).count
         return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: columns), spacing: 14) {
             metric("全部询盘", count: base.count, icon: "tray", color: atlasAccent, dates: base.map(\.created)) { crm.page = .inquiries; category = "全部询盘"; stage = nil }
             metric("新询盘", count: base.filter { $0.stage == .fresh }.count, icon: "sparkle", color: .blue, dates: base.filter { $0.stage == .fresh }.map(\.created)) { crm.page = .inquiries; category = "新询盘"; stage = nil }
             metric("今日回信封数", count: replyCount ?? 0, icon: "arrowshape.turn.up.left", color: Palette.mint, value: replyValue, note: explanation) {
                 crm.refreshReplyCounts(mail, force: true)
             }
-            metric("今日已回复询盘", count: inquiryCount, icon: "tray.full", color: Palette.mint, value: inquiryValue) {
-                crm.page = .inquiries; category = "今日已回复询盘"; stage = nil
+            metric("今日首回询盘", count: inquiryCount, icon: "tray.full", color: Palette.mint, value: inquiryValue,
+                   note: "按已核对的已发送记录判断首回。历史邮件不全时，可能还有尚未识别的此前回复。") {
+                crm.page = .inquiries; category = "今日首回询盘"; stage = nil
             }
-            metric("今日跟进", count: today, icon: "calendar", color: atlasAmber) { crm.page = .followups }
+            metric("今日跟进", count: followupCount, icon: "calendar", color: atlasAmber, value: followupValue,
+                   note: "今天到期的待办和今天再次回信的询盘，按询盘去重。") { crm.page = .followups }
             metric("已报价", count: base.filter { $0.stage == .quoted }.count, icon: "doc.text", color: AtlasVisual.violet, dates: crm.data.quotes.filter { ids.contains($0.inquiry) }.compactMap(\.sentAt)) { crm.page = .inquiries; category = "已报价"; stage = nil }
         }
     }
@@ -1003,20 +1015,22 @@ struct AtlasDashboard: View {
                 }
                 HStack(alignment: .lastTextBaseline, spacing: 3) {
                     Text(value ?? count.formatted()).font(.system(size: 34, weight: .semibold)).monospacedDigit()
+                        .lineLimit(1).minimumScaleFactor(0.55)
                     Spacer(minLength: 0)
                     if enoughHistory { AtlasTrace(values: bins, accent: color) }
                 }
-                if let note { Text(note).font(.caption2).foregroundStyle(.secondary).lineLimit(2) }
             }.padding(14)
-                .frame(maxWidth: .infinity, minHeight: 100, alignment: .leading)
+                .frame(maxWidth: .infinity)
+                .frame(height: 104, alignment: .leading)
                 .background(surface, in: RoundedRectangle(cornerRadius: Metrics.cardRadius))
                 .overlay(RoundedRectangle(cornerRadius: Metrics.cardRadius).strokeBorder(hairline))
-        }.buttonStyle(.plain).accessibilityElement(children: .combine)
+        }.buttonStyle(.plain).accessibilityElement(children: .combine).help(note ?? name)
+            .accessibilityHint(note ?? "")
     }
     private var filters: some View {
         VStack(alignment: .leading, spacing: 11) {
             HStack {
-                ForEach(["全部询盘", "新询盘", "今日已回复询盘", "已星标", "已报价", "已归档"], id: \.self) { tab in
+                ForEach(["全部询盘", "新询盘", "今日首回询盘", "已星标", "已报价", "已归档"], id: \.self) { tab in
                     Button(tab) { category = tab; index = 0 }
                         .buttonStyle(.plain).foregroundStyle(category == tab ? atlasAccent : Color.secondary)
                         .accessibilityAddTraits(category == tab ? .isSelected : [])
@@ -1311,11 +1325,33 @@ struct AtlasDashboard: View {
             return AtlasCRMIndex.matches(crm.search, row.searchFields + view.sources(row) + [task.title])
         }.sorted { $0.due < $1.due }
         let day = Calendar.current.startOfDay(for: now)
+        let repliedIDs = followupRepliesToday
+        let sentFollowups = scope.filter { !$0.archived && repliedIDs.contains($0.id) && view.matches(crm.search, row: $0) }
+            .sorted { $0.created > $1.created }
         let open = rows.filter { !$0.done && crm.data.inquiry($0.inquiry)?.active == true }
         return VStack(alignment: .leading, spacing: 16) {
-            if rows.isEmpty { empty("暂无跟进任务", "打开一条询盘即可安排跟进日期。", icon: "calendar") }
+            if rows.isEmpty && sentFollowups.isEmpty { empty("暂无跟进", "再次回复询盘会出现在这里，也可以手动安排跟进。", icon: "calendar") }
+            if !sentFollowups.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("今日已回信跟进").font(.headline)
+                    ForEach(sentFollowups) { row in
+                        Button { crm.inquiryID = row.id } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(row.title.isEmpty ? row.customer : row.title).lineLimit(1)
+                                    AtlasCustomerLine(item: row)
+                                }
+                                Spacer()
+                                Label("已回信", systemImage: "arrowshape.turn.up.left").foregroundStyle(.secondary)
+                                Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                            }.padding(12).background(surface, in: RoundedRectangle(cornerRadius: 9))
+                                .contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    }
+                }
+            }
             taskSection("已逾期", open.filter { $0.due < day })
-            taskSection("今天", open.filter { Calendar.current.isDate($0.due, inSameDayAs: now) })
+            taskSection("今日待办", open.filter { followupDueToday($0) })
             taskSection("即将到期", open.filter { $0.due >= day && !Calendar.current.isDate($0.due, inSameDayAs: now) })
             taskSection("已完成", rows.filter(\.done))
             taskSection("已暂停", rows.filter { !$0.done && crm.data.inquiry($0.inquiry)?.active != true })

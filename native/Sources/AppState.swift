@@ -4175,6 +4175,7 @@ extension AppState {
         let expected = Set(currentAccounts.map(\.id))
         var checked = Set<String>()
         var observed = [AtlasSentReply]()
+        var historical = [AtlasSentReply]()
         var originals: [String: [String: Set<String>]] = [:]
         var threads: [String: [String: Set<String>]] = [:]
         let lifetime = syncLifetime
@@ -4189,6 +4190,13 @@ extension AppState {
         }
 
         for link in links {
+            if link.stableID.hasPrefix("rfc:"),
+               let prefix = link.stableID.dropFirst(4).firstIndex(of: ":"),
+               let end = link.stableID[link.stableID.index(after: prefix)...].firstIndex(of: ">") {
+                for id in AtlasSentReply.ids(String(link.stableID[link.stableID.index(after: prefix)...end])) {
+                    originals[link.account, default: [:]][id, default: []].insert(link.key)
+                }
+            }
             if let cached = threadDetails[link.key] ?? messageStore[link.key].flatMap({ cache.detail($0) }),
                cached.message.key == link.key, cached.message.accountID == link.account {
                 recordOriginal(cached.message, cached)
@@ -4199,23 +4207,46 @@ extension AppState {
 
         var unknownLocalIDs = Set<String>()
         for item in outboxStore.all() where item.state == "sent" && item.forwardOf == nil {
-            guard expected.contains(item.accountID), let date = item.sentAt, day.contains(date),
+            guard expected.contains(item.accountID), let date = item.sentAt, date <= now,
                   item.replySource != nil || item.replyToMessageID != nil || !AtlasSentReply.ids(item.inReplyTo).isEmpty else { continue }
             var ids: Set<String> = ["local:" + item.id]
             if let rfc = AtlasSentReply.ids(item.sentMessageID).first { ids.insert("rfc:" + rfc) }
             else if let remote = item.sentMessageID, !remote.isEmpty { ids.insert("remote:" + remote) }
-            else { unknownLocalIDs.insert(item.accountID) }
-            observed.append(.init(account: item.accountID, date: date, identifiers: ids,
-                                  sourceKeys: Set(item.replySource.map { [$0.key] } ?? []),
-                                  parentIDs: AtlasSentReply.ids(item.inReplyTo), threadID: item.replySource?.threadID))
+            else if day.contains(date) { unknownLocalIDs.insert(item.accountID) }
+            let reply = AtlasSentReply(account: item.accountID, date: date, identifiers: ids,
+                                       sourceKeys: Set(item.replySource.map { [$0.key] } ?? []),
+                                       parentIDs: AtlasSentReply.ids(item.inReplyTo), threadID: item.replySource?.threadID)
+            if day.contains(date) { observed.append(reply) }
+            else if date < day.start { historical.append(reply) }
+        }
+
+        func headerReply(_ message: MailMessage, _ replyHeader: String?, _ referenceHeader: String?, _ idHeader: String?) -> AtlasSentReply? {
+            let subject = message.subject.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !subject.hasPrefix("fwd:"), !subject.hasPrefix("fw:") else { return nil }
+            let parents = AtlasSentReply.ids(replyHeader).union(AtlasSentReply.ids(referenceHeader))
+            guard !parents.isEmpty else { return nil }
+            let ids = Set(["remote:" + message.id] + AtlasSentReply.ids(idHeader).map { "rfc:" + $0 })
+            return .init(account: message.accountID, date: message.date, identifiers: ids, sourceKeys: [message.key],
+                         parentIDs: parents, threadID: message.threadID)
         }
 
         if !fixture {
+            let cachedDetails = Set(cache.detailKeys())
+            let knownMessages = Array(messageStore.values)
             for account in currentAccounts {
                 guard !Task.isCancelled, acceptsLifetimeReply(accountID: account.id, lifetime: lifetime) else { continue }
                 do {
                     let context = try await mailbox(account)
                     guard let sent = context.sent else { continue }
+                    for message in knownMessages where message.date < day.start && message.accountID == account.id &&
+                        message.remoteID == context.remoteID && message.origin == context.origin && message.folderID == sent.id {
+                        let detail = threadDetails[message.key] ?? (cachedDetails.contains(message.key) ? cache.detail(message) : nil)
+                        if let reply = headerReply(message, message.imapReplyHeader ?? detail?.rfcInReplyTo,
+                                                   message.imapReferenceHeader ?? detail?.rfcReferences,
+                                                   message.imapMessageID ?? detail?.rfcMessageID) {
+                            historical.append(reply)
+                        }
+                    }
                     var start = 1, complete = false, missingHeaders = false
                     var generation: UInt32?
                     var seen = Set<String>()
@@ -4238,7 +4269,12 @@ extension AppState {
                         if start == 1 { generation = page.imapUIDValidity }
                         else if generation != page.imapUIDValidity { throw MailFailure.response }
                         let messages = page.messages.filter { seen.insert($0.key).inserted }
-                        for message in messages where day.contains(message.date) {
+                        for message in messages where message.date < day.end {
+                            let today = message.date >= day.start
+                            if !today && message.imapReplyHeader == nil {
+                                // Only inspect older provider headers on an already-linked thread.
+                                guard let thread = message.threadID, threads[account.id]?[thread] != nil else { continue }
+                            }
                             try Task.checkCancellation()
                             var replyHeader = message.imapReplyHeader
                             var referenceHeader = message.imapReferenceHeader
@@ -4255,16 +4291,12 @@ extension AppState {
                                     replyHeader = fields["in-reply-to"]
                                     referenceHeader = fields["references"]
                                     idHeader = fields["message-id"]
-                                } catch { missingHeaders = true; continue }
+                                } catch { if today { missingHeaders = true }; continue }
                             }
-                            guard !message.subject.trimmingCharacters(in: .whitespacesAndNewlines)
-                                .lowercased().hasPrefix("fwd:") else { continue }
-                            let parents = AtlasSentReply.ids(replyHeader).union(AtlasSentReply.ids(referenceHeader))
-                            guard !parents.isEmpty else { continue }
-                            var ids: Set<String> = ["remote:" + message.id]
-                            ids.formUnion(AtlasSentReply.ids(idHeader).map { "rfc:" + $0 })
-                            observed.append(.init(account: account.id, date: message.date, identifiers: ids,
-                                                  parentIDs: parents, threadID: message.threadID))
+                            if let reply = headerReply(message, replyHeader, referenceHeader, idHeader) {
+                                if today { observed.append(reply) }
+                                else { historical.append(reply) }
+                            }
                         }
                         if !page.more || (!account.isIMAPSMTP && !messages.isEmpty && messages.allSatisfy({ $0.date < day.start })) {
                             complete = true; break
@@ -4288,20 +4320,15 @@ extension AppState {
             let omit = Set(unmatched.prefix(server.count).flatMap(\.identifiers))
             replies.removeAll { $0.account == account && !$0.identifiers.isDisjoint(with: omit) }
         }
-        let linkIDs = Dictionary(grouping: links, by: \.key).mapValues { Set($0.map(\.inquiry)) }
-        var matched = Set<UUID>()
-        for reply in replies {
-            var direct = reply.sourceKeys
-            for parent in reply.parentIDs { direct.formUnion(originals[reply.account]?[parent] ?? []) }
-            var exact = Set(direct.flatMap { linkIDs[$0] ?? [] })
-            if exact.isEmpty, let thread = reply.threadID {
-                let linked = Set((threads[reply.account]?[thread] ?? []).flatMap { linkIDs[$0] ?? [] })
-                if linked.count == 1 { exact = linked }
-            }
-            matched.formUnion(exact)
+        let linkIDs = Dictionary(grouping: links, by: \.account).mapValues { rows in
+            Dictionary(grouping: rows, by: \.key).mapValues { Set($0.map(\.inquiry)) }
         }
+        let historyWindow = DateInterval(start: .distantPast, end: day.end)
+        let knownReplies = AtlasSentReply.unique(historical.filter { valid.contains($0.account) } + replies,
+                                                 in: historyWindow, through: now)
+        let buckets = AtlasReplyBuckets.classify(knownReplies, today: day, links: linkIDs, originals: originals, threads: threads)
         return .init(day: day, replies: replies, checkedAccounts: checked.intersection(valid),
-                     expectedAccounts: expected.intersection(valid), inquiryIDs: matched)
+                     expectedAccounts: expected.intersection(valid), buckets: buckets)
     }
 
     func atlasConfirmedReplyKeys(in links: [AtlasLink]) -> Set<String> {
