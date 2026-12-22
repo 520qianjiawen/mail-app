@@ -28,12 +28,25 @@ final class AtlasWorkspace: ObservableObject {
     private(set) var cachedSourceTotalsByAccount: [String: [String: Int]] = [:]
     private(set) var cachedStages: [String: AtlasStage] = [:]
     @Published private(set) var cachedSentRecipients: [String: [String: Date]] = [:]
+    @Published private(set) var cachedAwaitingFollowups: [UUID: AtlasPendingCustomerReply] = [:]
     @Published private(set) var replySnapshot: AtlasReplySnapshot?
     @Published private(set) var checkingReplies = false
     private var replyCheck: Task<Void, Never>?
     private var replyCheckID = UUID()
     private var lastReplyCheck: Date?
     private var replyCheckQueued = false
+
+    func refreshAwaitingFollowups(_ mail: AppState, sentByAccount: [String: [String: Date]]? = nil) {
+        guard loaded, !mail.fixture else { return }
+        let sent = sentByAccount ?? cachedSentRecipients
+        let awaiting = mail.atlasAwaitingFollowupReplies(
+            inquiries: data.inquiries,
+            links: data.links,
+            sentByAccount: sent,
+            todayReplies: replySnapshot?.replies ?? []
+        )
+        if cachedAwaitingFollowups != awaiting { cachedAwaitingFollowups = awaiting }
+    }
 
     func refreshReplyCounts(_ mail: AppState, force: Bool = false) {
         guard opened, loaded, !mail.fixture else { return }
@@ -42,20 +55,27 @@ final class AtlasWorkspace: ObservableObject {
             if force { replyCheckQueued = true }
             return
         }
-        if !force, let lastReplyCheck, Calendar.current.isDate(lastReplyCheck, inSameDayAs: now),
+        if !force, let lastReplyCheck, AtlasBeijing.calendar.isDate(lastReplyCheck, inSameDayAs: now),
            now.timeIntervalSince(lastReplyCheck) < 300 { return }
         let id = UUID()
         replyCheckID = id
         checkingReplies = true
         lastReplyCheck = now
         let links = data.links
+        let inquiries = data.inquiries
+        let dates = Dictionary(inquiries.map { ($0.id, $0.created) }, uniquingKeysWith: min)
+        let earlier = replySnapshot?.evidence
         replyCheck = Task { @MainActor [weak self] in
-            let snapshot = await mail.atlasScanTodayReplies(now: now, links: links) { [weak self] update in
+            let snapshot = await mail.atlasScanTodayReplies(now: now, links: links, inquiryDates: dates, inquiries: inquiries, previous: earlier) { [weak self] update in
                 guard let self, self.replyCheckID == id, !Task.isCancelled else { return }
-                if update.shouldPublish(over: self.replySnapshot) { self.replySnapshot = update }
+                if update.shouldPublish(over: self.replySnapshot) {
+                    self.replySnapshot = update
+                    self.refreshAwaitingFollowups(mail)
+                }
             }
             guard let self, self.replyCheckID == id, !Task.isCancelled else { return }
             self.replySnapshot = snapshot
+            self.refreshAwaitingFollowups(mail)
             self.checkingReplies = false
             self.replyCheck = nil
             if self.replyCheckQueued {
@@ -166,13 +186,49 @@ final class AtlasWorkspace: ObservableObject {
         }
     }
 
-    func preview(_ detail: MailDetail) {
+    func intakeFromMessage(_ message: MailMessage, mail: AppState) {
+        guard loaded else { error = "正在打开 CRM，请稍后重试。"; return }
+        guard data.configuration.includes(message.accountID) else { settingUp = true; return }
+        guard let context = mail.atlasInboxContext(message) else {
+            error = AtlasError.unavailable.errorDescription
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let detail = try await mail.atlasReadOnlyBody(message, context: context)
+                self.preview(detail, mail: mail)
+            } catch {
+                self.error = "暂时无法读取该邮件正文；请打开原邮件后重试。"
+            }
+        }
+    }
+    func effectiveSourceDomains(for accountID: String? = nil, mail: AppState? = nil) -> Set<String> {
+        var domains = Set<String>()
+        if let mail {
+            let candidates = accountID.map { id in mail.accounts.filter { $0.id == id } }
+                ?? mail.accounts.filter { data.configuration.includes($0.id) }
+            for acc in candidates {
+                if let d = AtlasConfiguration.businessDomain(fromEmail: mail.email(for: acc.id)) { domains.insert(d) }
+                if let d = AtlasConfiguration.businessDomain(fromEmail: acc.name) { domains.insert(d) }
+            }
+        }
+        return domains
+    }
+
+    func effectiveSourceNames(mail: AppState? = nil) -> [String] {
+        data.configuration.effectiveSourceNames(extraDomains: effectiveSourceDomains(mail: mail))
+    }
+
+    func preview(_ detail: MailDetail, mail: AppState? = nil) {
         guard loaded else { error = "正在打开 CRM，请稍后重试。"; return }
         let configuration = data.configuration
         guard configuration.includes(detail.message.accountID) else { settingUp = true; return }
+        let ownDomains = effectiveSourceDomains(for: detail.message.accountID, mail: mail)
+        let known = configuration.effectiveSourceNames(extraDomains: ownDomains)
         Task {
-            var result = await Task.detached { AtlasIntake.read(detail) }.value
-            result.inquiry.source = configuration.category(submission: result.submissionURL, mailbox: result.account, original: result.inquiry.source)
+            var result = await Task.detached { AtlasIntake.read(detail, knownSources: known) }.value
+            result.inquiry.source = configuration.category(submission: result.submissionURL, mailbox: result.account, original: result.inquiry.source, extraDomains: ownDomains)
             intake = result
         }
     }
@@ -198,11 +254,12 @@ final class AtlasWorkspace: ObservableObject {
         guard !candidates.isEmpty, !checkingCandidates else { return }
         checkingCandidates = true
         Task {
-            defer { checkingCandidates = false }
+            defer { checkingCandidates = false; automaticallyFile(mail) }
             var found: [MailDetail] = []
             for item in candidates {
                 guard data.configuration.allowsAutomatic(item.accountID, receivedAt: item.date) else { continue }
-                if let result = try? await mail.fetchReadingDetail(item),
+                if let context = mail.atlasInboxContext(item),
+                   let result = try? await mail.atlasReadOnlyBody(item, context: context),
                    data.configuration.allowsAutomatic(item.accountID, receivedAt: item.date) { found.append(result) }
             }
             if found.isEmpty { error = "暂时无法读取候选邮件；未修改邮箱。"; return }
@@ -228,6 +285,11 @@ final class AtlasWorkspace: ObservableObject {
     private func startRequestedHistory(_ mail: AppState) {
         reconcileReplyStages(mail)
         backfillLocalInsights(mail)
+        if !requestedEnrichmentStarted, CommandLine.arguments.contains("--atlas-recover-form-titles") {
+            requestedEnrichmentStarted = true
+            enrichCustomers(mail, titlesOnly: true)
+            return
+        }
         if !requestedEnrichmentStarted, CommandLine.arguments.contains("--atlas-repair-cached-countries") {
             requestedEnrichmentStarted = true
             repairCachedCountries(mail)
@@ -246,32 +308,65 @@ final class AtlasWorkspace: ObservableObject {
     }
 
     func automaticallyFile(_ mail: AppState) {
-        guard loaded, !mail.fixture, !scanningHistory, !checkingCandidates, !busy else { return }
-        let selected = Array(mail.atlasCandidates.filter { !autoChecked.contains($0.key) }.prefix(12))
-        guard !selected.isEmpty else { return }
+        guard loaded, !mail.fixture, !scanningHistory, !checkingCandidates, !busy,
+              mail.atlasCandidates.contains(where: { !autoChecked.contains($0.key) }) else { return }
         checkingCandidates = true
         Task {
             defer { checkingCandidates = false }
-            var records = [AtlasHistoryIntake.Entry]()
-            for msg in selected {
-                guard data.configuration.allowsAutomatic(msg.accountID, receivedAt: msg.date),
-                      let acc = mail.accounts.first(where: { $0.id == msg.accountID }) else { continue }
-                do {
-                    let context = try await mail.mailbox(acc)
-                    guard context.inbox?.id == msg.folderID else { continue }
+            var attempted = Set<String>()
+            while !Task.isCancelled, !scanningHistory, !busy {
+                let selected = Array(mail.atlasCandidates.filter {
+                    !autoChecked.contains($0.key) && !attempted.contains($0.key)
+                }.prefix(12))
+                guard !selected.isEmpty else { return }
+                var records = [AtlasHistoryIntake.Entry]()
+                var inspected = Set<String>()
+                var rejected = Set<String>()
+                var bodyOnlyNoise = Set<String>()
+                for msg in selected {
+                    attempted.insert(msg.key)
+                    guard data.configuration.allowsAutomatic(msg.accountID, receivedAt: msg.date),
+                          let context = mail.atlasInboxContext(msg) else { continue }
                     let own = Set((context.addresses + [context.email]).map { $0.lowercased() })
-                    let detail = try await mail.atlasReadOnlyBody(msg, context: context)
-                    autoChecked.insert(msg.key)
-                    if let entry = AtlasHistoryIntake.entry(detail, own: own, sent: false, config: data.configuration),
-                       entry.strong && !entry.outgoing { records.append(entry) }
-                } catch { continue }
+                    do {
+                        let detail = try await mail.atlasReadOnlyBody(msg, context: context)
+                        guard mail.atlasInboxContext(msg) != nil, detail.message.key == msg.key,
+                              detail.message.origin == msg.origin,
+                              data.configuration.allowsAutomatic(msg.accountID, receivedAt: msg.date) else { continue }
+                        inspected.insert(msg.key)
+                        if let entry = AtlasHistoryIntake.entry(detail, own: own, sent: false, config: data.configuration) {
+                            if entry.outgoing { rejected.insert(msg.key) }
+                            else {
+                                records.append(entry)
+                                if !mail.isAtlasCandidate(msg), !entry.suggestsInquiry { bodyOnlyNoise.insert(msg.key) }
+                            }
+                        } else if !mail.isAtlasCandidate(msg) {
+                            rejected.insert(msg.key)
+                        }
+                    } catch { continue } // Retry failed reads after the next inbox refresh.
+                }
+                // Re-check the mailbox after all asynchronous reads and merge inside
+                // the database transaction, where duplicates/settings are revalidated.
+                let batch = records.filter { mail.atlasInboxContext($0.message) != nil }
+                do {
+                    if !batch.isEmpty {
+                        data = try await store.write { value in try AtlasHistoryIntake.merge(batch, into: &value, automatic: true) }
+                        mail.useAtlasConfiguration(data)
+                        var identities: [String: Set<String>] = [:]
+                        for link in data.links { identities[link.account, default: []].insert(link.stableID) }
+                        for entry in batch {
+                            if let id = entry.draft.stableID, identities[entry.message.accountID]?.contains(id) == true {
+                                rejected.insert(entry.message.key)
+                            }
+                        }
+                    }
+                    autoChecked.formUnion(inspected)
+                    mail.finishAtlasCandidates(rejected.union(bodyOnlyNoise))
+                } catch {
+                    self.error = AtlasError.database.errorDescription
+                    return
+                }
             }
-            let batch = records
-            guard !batch.isEmpty else { return }
-            do {
-                data = try await store.write { value in try AtlasHistoryIntake.merge(batch, into: &value, automatic: true) }
-                mail.useAtlasConfiguration(data.configuration, linked: Set(data.links.map(\.key)))
-            } catch { self.error = AtlasError.database.errorDescription }
         }
     }
 
@@ -341,7 +436,7 @@ final class AtlasWorkspace: ObservableObject {
                                     if sent {
                                         let recipientHint = AtlasHistoryIntake.addresses((message.fromAddress ?? "") + " " + message.sender)
                                         if !topics.contains(topic) && recipientHint.isDisjoint(with: buyerEmails) { continue }
-                                    } else if !AtlasHistoryIntake.candidate(message) && !topics.contains(topic) { continue }
+                                    } else if !AtlasHistoryIntake.candidate(message, productKeywords: cfg.activeProductKeywords) && !topics.contains(topic) { continue }
                                     do {
                                         let detail = try await mail.atlasReadOnlyBody(message, context: context)
                                         if let entry = AtlasHistoryIntake.entry(detail, own: own, sent: sent, config: cfg) { proposals.append(entry) }
@@ -395,6 +490,7 @@ final class AtlasWorkspace: ObservableObject {
         if cachedSentRecipients != sentByAccount { cachedSentRecipients = sentByAccount }
         let threadActivity = mail.atlasLatestThreadActivity(for: data.links)
         if cachedThreadActivity != threadActivity { cachedThreadActivity = threadActivity }
+        refreshAwaitingFollowups(mail, sentByAccount: sentByAccount)
         let freshRows = data.inquiries.filter { $0.stage == .fresh && !$0.archived }
         guard !freshRows.isEmpty else { return }
         let freshIDs = Set(freshRows.map(\.id))
@@ -461,6 +557,7 @@ final class AtlasWorkspace: ObservableObject {
                                     needsCountry: needsCountry, needsTitle: needsTitle, details: details))
         }
         guard !jobs.isEmpty else { return }
+        let configuredSources = data.configuration.sourceNames
         Task {
             let (countries, titles) = await Task.detached(priority: .utility) { () -> ([UUID: String], [UUID: String]) in
                 var countryPatches: [UUID: String] = [:]
@@ -469,13 +566,13 @@ final class AtlasWorkspace: ObservableObject {
                     var foundCountry: String?
                     var foundTitle: String?
                     for detail in job.details {
-                        let proposal = AtlasIntake.read(detail)
+                        let proposal = AtlasIntake.read(detail, knownSources: configuredSources)
                         guard !proposal.conflict else { continue }
                         if job.needsCountry, foundCountry == nil, !proposal.inquiry.country.isEmpty {
                             foundCountry = proposal.inquiry.country
                         }
-                        if job.needsTitle, foundTitle == nil, !AtlasIntake.isGenericFormTitle(proposal.inquiry.title) {
-                            foundTitle = proposal.inquiry.title
+                        if job.needsTitle, foundTitle == nil {
+                            foundTitle = proposal.recoveredFormTitle(for: job.email)
                         }
                         if (!job.needsCountry || foundCountry != nil) && (!job.needsTitle || foundTitle != nil) { break }
                     }
@@ -520,7 +617,7 @@ final class AtlasWorkspace: ObservableObject {
                 for link in grouped[row.id] ?? [] where data.configuration.includes(link.account) {
                     guard let original = mail.messageStore[link.key], original.accountID == link.account,
                           let detail = mail.cache.detail(original) else { continue }
-                    let proposal = AtlasIntake.read(detail)
+                    let proposal = AtlasIntake.read(detail, knownSources: data.configuration.sourceNames)
                     guard !proposal.conflict, proposal.inquiry.countryIsEstimated == true,
                           !proposal.inquiry.country.isEmpty,
                           proposal.inquiry.email.caseInsensitiveCompare(row.email) == .orderedSame else { continue }
@@ -553,17 +650,18 @@ final class AtlasWorkspace: ObservableObject {
         }
     }
 
-    func enrichCustomers(_ mail: AppState, companiesOnly: Bool = false, signaturesOnly: Bool = false) {
+    func enrichCustomers(_ mail: AppState, companiesOnly: Bool = false, signaturesOnly: Bool = false, titlesOnly: Bool = false) {
         guard loaded, !mail.fixture, !scanningHistory, !enriching else { return }
         enriching = true
         Task {
             defer { enriching = false }
             let reportURL = mail.preferences.directory.appendingPathComponent(
-                signaturesOnly ? "crm-signature-progress.json" : (companiesOnly ? "crm-company-progress.json" : "crm-enrichment-progress.json")
+                titlesOnly ? "crm-title-progress.json" : signaturesOnly ? "crm-signature-progress.json" : (companiesOnly ? "crm-company-progress.json" : "crm-enrichment-progress.json")
             )
             let grouped = Dictionary(grouping: data.links, by: \.inquiry)
             let eligible = data.inquiries.filter { row in
                 guard AtlasIntake.safeAddress(row.email) != nil, !(grouped[row.id] ?? []).isEmpty else { return false }
+                if titlesOnly { return AtlasIntake.isGenericFormTitle(row.title) }
                 if signaturesOnly { return row.missingSignatureDetails }
                 if companiesOnly { return row.company.isEmpty }
                 return row.name.isEmpty || row.country.isEmpty || row.company.isEmpty || row.missingSignatureDetails || AtlasIntake.isGenericFormTitle(row.title)
@@ -572,7 +670,7 @@ final class AtlasWorkspace: ObservableObject {
             var contexts = [String: MailboxSession]()
             var temporarilyUnavailable = Set<String>()
             @MainActor func publish(_ running: Bool) {
-                historySummary = "补全客户资料：已检查 \(completed)/\(eligible.count) 条，补全 \(updated) 条"
+                historySummary = "\(titlesOnly ? "补全询盘主题" : "补全客户资料")：已检查 \(completed)/\(eligible.count) 条，补全 \(updated) 条"
                 if unreadable > 0 { historySummary += "；\(unreadable) 条未能读取原邮件" }
                 let payload = ["phase": running ? "running" : "done", "checked": completed,
                                "total": eligible.count, "updated": updated, "unreadable": unreadable] as [String: Any]
@@ -584,19 +682,37 @@ final class AtlasWorkspace: ObservableObject {
                 if Task.isCancelled { break }
                 var enriched = row
                 var opened = false
-                let links = (grouped[row.id] ?? []).sorted { $0.date < $1.date }
+                let links = (grouped[row.id] ?? []).filter { !titlesOnly || data.configuration.includes($0.account) }.sorted {
+                    if titlesOnly, AtlasIntake.isGenericFormTitle($0.subject) != AtlasIntake.isGenericFormTitle($1.subject) {
+                        return AtlasIntake.isGenericFormTitle($0.subject)
+                    }
+                    return $0.date < $1.date
+                }
                 for link in links.prefix(4) where data.configuration.includes(link.account) {
                     guard !temporarilyUnavailable.contains(link.account),
                           let original = mail.messageStore[link.key], original.accountID == link.account,
                           let account = mail.accounts.first(where: { $0.id == link.account }) else { continue }
                     do {
+                        if titlesOnly, let cached = mail.cache.detail(original),
+                           let title = AtlasIntake.read(cached, knownSources: data.configuration.sourceNames).recoveredFormTitle(for: row.email) {
+                            opened = true
+                            enriched.title = title
+                            break
+                        }
                         let context: MailboxSession
                         if let saved = contexts[link.account] { context = saved }
                         else { context = try await mail.mailbox(account); contexts[link.account] = context }
                         var detail = try await mail.atlasReadOnlyBody(original, context: context)
                         if detail.sourceIP == nil { detail.sourceIP = mail.cache.sourceIP(original) }
                         opened = true
-                        let proposal = AtlasIntake.read(detail)
+                        let proposal = AtlasIntake.read(detail, knownSources: data.configuration.sourceNames)
+                        if titlesOnly {
+                            if let title = proposal.recoveredFormTitle(for: row.email) {
+                                enriched.title = title
+                                break
+                            }
+                            continue
+                        }
                         let matchesBuyer = !row.email.isEmpty && (
                             proposal.inquiry.email.caseInsensitiveCompare(row.email) == .orderedSame ||
                             proposal.candidates.contains { $0.caseInsensitiveCompare(row.email) == .orderedSame }
@@ -612,9 +728,9 @@ final class AtlasWorkspace: ObservableObject {
                               proposal.inquiry.email.caseInsensitiveCompare(row.email) == .orderedSame else { continue }
                         enriched.fillCRMContactBlanks(from: proposal.inquiry, companiesOnly: companiesOnly,
                                                        signaturesOnly: signaturesOnly)
-                        if !companiesOnly && !signaturesOnly && AtlasIntake.isGenericFormTitle(enriched.title) &&
-                           !AtlasIntake.isGenericFormTitle(proposal.inquiry.title) {
-                            enriched.title = proposal.inquiry.title
+                        if !companiesOnly && !signaturesOnly && AtlasIntake.isGenericFormTitle(enriched.title),
+                           let title = proposal.recoveredFormTitle(for: row.email) {
+                            enriched.title = title
                         }
                         if signaturesOnly ? !enriched.missingSignatureDetails :
                             (!enriched.company.isEmpty && (companiesOnly ||
@@ -625,7 +741,7 @@ final class AtlasWorkspace: ObservableObject {
                         }
                     }
                 }
-                if !companiesOnly && !signaturesOnly && enriched.country.isEmpty,
+                if !titlesOnly && !companiesOnly && !signaturesOnly && enriched.country.isEmpty,
                    let inferred = AtlasIntake.inferCountryFromContact(email: enriched.email, website: enriched.website, phone: enriched.phone) {
                     enriched.country = inferred
                     enriched.countryIsEstimated = true
@@ -640,8 +756,10 @@ final class AtlasWorkspace: ObservableObject {
                             guard let i = value.inquiries.firstIndex(where: { $0.id == row.id }) else { return }
                             let live = value.inquiries[i].email
                             guard !live.isEmpty, live.caseInsensitiveCompare(row.email) == .orderedSame else { return }
-                            value.inquiries[i].fillCRMContactBlanks(from: candidate, companiesOnly: companiesOnly,
-                                                                   signaturesOnly: signaturesOnly)
+                            if !titlesOnly {
+                                value.inquiries[i].fillCRMContactBlanks(from: candidate, companiesOnly: companiesOnly,
+                                                                       signaturesOnly: signaturesOnly)
+                            }
                             if titleUpgraded && AtlasIntake.isGenericFormTitle(value.inquiries[i].title) {
                                 value.inquiries[i].title = candidate.title
                             }
@@ -692,7 +810,7 @@ struct AtlasDashboard: View {
     private var projection: AtlasCRMIndex { crm.index }
     private var scope: [AtlasInquiry] {
         projection.scoped(crm.data.inquiries, account: account, source: crm.source,
-                          country: country, since: recentOnly ? Calendar.current.date(byAdding: .day, value: -30, to: now) : nil)
+                          country: country, since: recentOnly ? AtlasBeijing.calendar.date(byAdding: .day, value: -30, to: now) : nil)
     }
     private func lastReplyDate(for item: AtlasInquiry, view: AtlasCRMIndex, sentByAccount: [String: [String: Date]]) -> Date? {
         let links = view.linksByInquiry[item.id] ?? []
@@ -716,43 +834,100 @@ struct AtlasDashboard: View {
         return latest
     }
     private func elapsedDaysText(since date: Date) -> String {
-        let cal = Calendar.current
+        let cal = AtlasBeijing.calendar
         let days = cal.dateComponents([.day], from: cal.startOfDay(for: date), to: cal.startOfDay(for: now)).day ?? 0
         if days <= 0 { return "今天" }
         return "\(days) 天前"
     }
     private func isReplyStale(since date: Date, item: AtlasInquiry) -> Bool {
         guard item.active else { return false }
-        let cal = Calendar.current
+        let cal = AtlasBeijing.calendar
         let days = cal.dateComponents([.day], from: cal.startOfDay(for: date), to: cal.startOfDay(for: now)).day ?? 0
         return days >= 7
     }
     private var todayReplySnapshot: AtlasReplySnapshot? {
-        guard let snapshot = crm.replySnapshot, Calendar.current.isDate(snapshot.day.start, inSameDayAs: now) else { return nil }
+        guard let snapshot = crm.replySnapshot, snapshot.day == AtlasBeijing.day(for: now) else { return nil }
         return snapshot
     }
     private var firstRepliesToday: Set<UUID> {
-        todayReplySnapshot?.buckets.inquiryIDs(account: account, followup: false) ?? []
+        guard let buckets = todayReplySnapshot?.buckets else { return [] }
+        return buckets.inquiryIDs(account: account, followup: false)
+            .union(buckets.unverifiedFirstIDs(account: account))
     }
     private var followupRepliesToday: Set<UUID> {
         todayReplySnapshot?.buckets.inquiryIDs(account: account, followup: true) ?? []
     }
 
     private func followupDueToday(_ task: AtlasFollowup) -> Bool {
-        !task.done && Calendar.current.isDate(task.due, inSameDayAs: now) &&
+        !task.done && AtlasBeijing.calendar.isDate(task.due, inSameDayAs: now) &&
             crm.data.inquiry(task.inquiry)?.active == true
+    }
+
+    private func pendingInquiryIDs(in rows: [AtlasInquiry], todayOnly: Bool) -> Set<UUID> {
+        let sent = todayReplySnapshot?.buckets
+        var replied = sent?.inquiryIDs(account: "", followup: false) ?? []
+        replied.formUnion(sent?.inquiryIDs(account: "", followup: true) ?? [])
+        // An unverified *first* reply is nevertheless a verified sent reply.
+        replied.formUnion(sent?.unverifiedFirstIDs(account: "") ?? [])
+        let candidates = rows.compactMap { row -> (UUID, [AtlasLink])? in
+            let links = projection.linksByInquiry[row.id] ?? []
+            // linked dates are original message timestamps, not import times.
+            // The intake mailbox supplies the receive date. Externally pasted/imported
+            // mail has no trustworthy mailbox receipt timestamp.
+            let firstReceived = links.filter { $0.account != AtlasImport.externalAccount }.map(\.date).min()
+            guard AtlasBeijing.isPending(received: firstReceived, active: row.active, replied: replied.contains(row.id),
+                                         todayOnly: todayOnly, now: now) else { return nil }
+            return (row.id, links)
+        }
+        let confirmed = mail.atlasConfirmedReplyKeys(in: candidates.flatMap { $0.1 })
+        return Set(candidates.compactMap { id, links in
+            links.contains { confirmed.contains($0.key) } ? nil : id
+        })
+    }
+
+    private var recentUnrepliedEmails: [MailMessage] {
+        let includedIDs = Set(mail.accounts.map(\.id).filter { crm.data.configuration.includes($0) })
+        let targetAccounts: Set<String> = account.isEmpty ? includedIDs : includedIDs.intersection([account])
+        guard !targetAccounts.isEmpty else { return [] }
+        let view = projection
+        let query = crm.search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let countryFilter = country.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let all = mail.atlasRecentUnrepliedEmails(
+            accountIDs: targetAccounts,
+            links: crm.data.links,
+            inquiries: crm.data.inquiries,
+            todayReplies: todayReplySnapshot?.replies ?? [],
+            sentByAccount: crm.cachedSentRecipients,
+            now: now
+        )
+        return all.filter { msg in
+            let linkedRows = (view.linksByKey[msg.key] ?? []).compactMap { crm.data.inquiry($0.inquiry) }
+            if !crm.source.isEmpty {
+                guard linkedRows.contains(where: { view.sources($0).contains(crm.source) }) else { return false }
+            }
+            if !countryFilter.isEmpty {
+                guard linkedRows.contains(where: { $0.country.lowercased().contains(countryFilter) }) else { return false }
+            }
+            if !query.isEmpty {
+                let mailHay = [msg.sender, msg.fromAddress ?? "", msg.subject, msg.preview].joined(separator: "\n").lowercased()
+                if mailHay.contains(query) { return true }
+                return linkedRows.contains { view.matches(crm.search, row: $0) }
+            }
+            return true
+        }
     }
 
     private var matches: [AtlasInquiry] {
         let view = projection
         let sentByAccount = sort == "最久未回" ? crm.cachedSentRecipients : [:]
+        let pending: Set<UUID> = category == "待回复" ? pendingInquiryIDs(in: statisticsScope, todayOnly: false) : []
         return scope.filter { row in
             (category == "已归档" ? row.archived : !row.archived) &&
-            (category != "新询盘" || row.stage == .fresh) &&
+            (category != "待回复" || pending.contains(row.id)) &&
             (category != "今日首回询盘" || firstRepliesToday.contains(row.id)) &&
             (category != "已星标" || row.starred) &&
             (category != "已报价" || row.stage == .quoted) &&
-            (stage == nil || stage == row.stage) &&
+            (stage == nil || stage == row.stage || category == "待回复") &&
             view.matches(crm.search, row: row)
         }.sorted { lhs,rhs in
             if sort == "最早" { return lhs.created < rhs.created }
@@ -806,15 +981,18 @@ struct AtlasDashboard: View {
                             if crm.page != .inquiries { sharedScopeControls }
                             switch crm.page {
                             case .inquiries:
-                                AtlasPipelineCard(counts: visiblePipeline, selected: stage, date: now, source: crm.source) { picked in
+                                let usedSidebar: CGFloat = sidebar ? effectiveSidebar + 5 : 0
+                                let padding: CGFloat = geo.size.width < 1000 ? 32 : 52
+                                let tableWidth = max(0, min(1500, geo.size.width - usedSidebar) - padding)
+                                AtlasPipelineCard(counts: visiblePipeline, selected: stage, date: now, source: crm.source,
+                                                  columns: tableWidth >= 830 ? 8 : 4) { picked in
                                     category = "全部询盘"; stage = stage == picked ? nil : picked; index = 0
                                 }
-                                metrics(columns: geo.size.width < 900 ? 2 : geo.size.width < 1450 ? 3 : 6)
+                                metrics(columns: tableWidth >= 830 ? 6 : tableWidth >= 480 ? 3 : 2)
                                 filters
-                                if board { kanban } else {
-                                    let usedSidebar: CGFloat = sidebar ? effectiveSidebar + 5 : 0
-                                    let padding: CGFloat = geo.size.width < 1000 ? 32 : 52
-                                    let tableWidth = min(1500, geo.size.width - usedSidebar) - padding
+                                if category == "24h 未回邮件" {
+                                    recentEmailList(availableWidth: tableWidth)
+                                } else if board { kanban } else {
                                     list(availableWidth: tableWidth)
                                 }
                             case .contacts:
@@ -823,7 +1001,9 @@ struct AtlasDashboard: View {
                                 contacts(availableWidth: min(1500, geo.size.width - usedSidebar) - padding)
                             case .followups: followups
                             case .quotes: AtlasQuotesView(crm: crm, mail: mail, inquiries: scope)
-                            case .statistics: statistics(columns: geo.size.width < 1100 ? 2 : 5)
+                            case .statistics:
+                                let available = geo.size.width - (sidebar ? effectiveSidebar + 5 : 0) - (geo.size.width < 1000 ? 32 : 52)
+                                statistics(columns: available >= 830 ? 6 : available >= 480 ? 3 : 2)
                             }
                         }
                         .padding(geo.size.width < 1000 ? 16 : 26)
@@ -840,11 +1020,13 @@ struct AtlasDashboard: View {
         .onChange(of: crm.search) { _, _ in index = 0; contactPage = 0 }
         .onChange(of: crm.source) { _, _ in index = 0; contactPage = 0; selectedContact = nil }
         .onChange(of: account) { _, _ in index = 0; contactPage = 0; selectedContact = nil }
-        .onChange(of: country) { _, _ in contactPage = 0 }
-        .onChange(of: recentOnly) { _, _ in contactPage = 0 }
+        .onChange(of: country) { _, _ in index = 0; contactPage = 0 }
+        .onChange(of: recentOnly) { _, _ in index = 0; contactPage = 0 }
         .onChange(of: mail.accounts.map(\.id)) { _, ids in
             if !account.isEmpty && !ids.contains(account) { account = "" }
         }
+        .environment(\.timeZone, AtlasBeijing.zone)
+        .environment(\.calendar, AtlasBeijing.calendar)
         .onReceive(ticker) { now = $0; crm.refreshReplyCounts(mail) }
     }
 
@@ -861,8 +1043,9 @@ struct AtlasDashboard: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 5) {
                     ForEach(AtlasWorkspace.Page.allCases, id: \.self) { item in
+                        let followupBadge = Set(crm.data.dueTasks(now: now).map(\.inquiry)).union(crm.cachedAwaitingFollowups.keys).count
                         navButton(item.rawValue, icon: item.icon, selected: crm.page == item,
-                                  count: item == .followups ? crm.data.dueTasks(now: now).count : nil) {
+                                  count: item == .followups ? followupBadge : nil) {
                             crm.page = item
                         }
                     }
@@ -884,7 +1067,7 @@ struct AtlasDashboard: View {
                     navButton("全部网站来源", icon: "globe", selected: crm.source.isEmpty, count: nil) {
                         crm.source = ""; category = "全部询盘"; stage = nil
                     }
-                    ForEach(crm.data.configuration.sourceNames + [AtlasIntake.direct, AtlasIntake.unknown], id: \.self) { domain in
+                    ForEach(crm.effectiveSourceNames(mail: mail) + [AtlasIntake.direct, AtlasIntake.unknown], id: \.self) { domain in
                         navButton(domain, icon: "circle.fill", selected: crm.source == domain,
                                   count: sourceTotal(domain)) {
                             crm.source = domain; category = "全部询盘"; stage = nil
@@ -931,6 +1114,8 @@ struct AtlasDashboard: View {
             Button { sidebar.toggle() } label: { Image(systemName: "sidebar.left") }.help("收起或展开导航").accessibilityLabel("收起或展开导航")
             if !sidebar { Button("返回邮件") { crm.opened = false } }
             Text("Atlas CRM › \(crm.page.rawValue)").font(.subheadline).lineLimit(1)
+            Text("北京时间").font(.caption2).foregroundStyle(.secondary).fixedSize()
+                .help("工作台所有日期按 Asia/Shanghai（UTC+8）显示")
             Spacer(minLength: 4)
             TextField("搜索客户、域名、主题或设备", text: $crm.search).textFieldStyle(.roundedBorder)
                 .frame(maxWidth: 285).focused($searchFocused)
@@ -941,9 +1126,40 @@ struct AtlasDashboard: View {
         }.padding(.horizontal, 20).frame(height: 60).background(surface)
     }
     private var heading: some View {
-        HStack {
-            Text(crm.page.rawValue).font(.system(size: 29, weight: .semibold)).accessibilityAddTraits(.isHeader)
-            Spacer()
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .bottom, spacing: 16) {
+                headingIdentity
+                Spacer(minLength: 8)
+                headingActions
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                headingIdentity
+                ScrollView(.horizontal) { headingActions }.scrollIndicators(.hidden)
+            }
+        }
+        .padding(.bottom, 2)
+    }
+    private var headingIdentity: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Label("商务工作台", systemImage: crm.page.icon)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(atlasAccent)
+            Text(crm.page.rawValue)
+                .font(.system(size: 30, weight: .semibold)).accessibilityAddTraits(.isHeader)
+            Text(pagePurpose).font(.subheadline).foregroundStyle(.secondary)
+        }
+    }
+    private var pagePurpose: String {
+        switch crm.page {
+        case .inquiries: return "查看新询盘、回信和各阶段进度。"
+        case .contacts: return "从公司和联系人找到对应询盘。"
+        case .followups: return "先看逾期和今日待办，再安排下一步。"
+        case .quotes: return "管理草稿、报价版本与发送记录。"
+        case .statistics: return "查看各阶段、报价与市场分布。"
+        }
+    }
+    private var headingActions: some View {
+        HStack(spacing: 7) {
             if crm.page == .inquiries || crm.page == .contacts {
                 if crm.page == .inquiries, !mail.atlasCandidates.isEmpty {
                     Button("待核对（\(mail.atlasCandidates.count)）") { crm.reviewNewMail(mail) }
@@ -988,78 +1204,92 @@ struct AtlasDashboard: View {
         let partial = snapshot.map { !expected.isSubset(of: $0.checkedAccounts) } ?? false
         let replyCount = snapshot?.replies.filter { account.isEmpty || $0.account == account }.count
         let inquiryCount = ids.intersection(firstRepliesToday).count
-        let dueIDs = Set(crm.data.followups.filter { ids.contains($0.inquiry) && followupDueToday($0) }.map(\.inquiry))
-        let followupCount = ids.intersection(followupRepliesToday).union(dueIDs).count
+        let unverifiedFirst = ids.intersection(snapshot?.buckets.unverifiedFirstIDs(account: account) ?? []).count
+        let awaitingIDs = Set(crm.cachedAwaitingFollowups.keys)
+        let followupCount = ids.intersection(awaitingIDs).count
         let labels = AtlasReplyMetricLabels(replyCount: replyCount, inquiries: inquiryCount, followups: followupCount,
-                                            checking: crm.checkingReplies, partial: partial)
+                                            checking: crm.checkingReplies, partial: partial, unverifiedFirst: 0)
         let explanation = crm.checkingReplies ? "正在核对已发送邮件；先显示已确认的封数" :
             (partial ? "部分邮箱未能完整核对；可点此重试" : "按已发送回信去重，不含普通发信和收到的邮件")
-        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: columns), spacing: 14) {
-            metric("全部询盘", count: base.count, icon: "tray", color: atlasAccent, dates: base.map(\.created)) { crm.page = .inquiries; category = "全部询盘"; stage = nil }
-            metric("新询盘", count: base.filter { $0.stage == .fresh }.count, icon: "sparkle", color: .blue, dates: base.filter { $0.stage == .fresh }.map(\.created)) { crm.page = .inquiries; category = "新询盘"; stage = nil }
+        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 1), count: columns), spacing: 1) {
+            metric("全部询盘", count: base.count, icon: "tray", color: atlasAccent) { crm.page = .inquiries; category = "全部询盘"; stage = nil }
+            metric("24h 未回邮件", count: recentUnrepliedEmails.count, icon: "sparkle", color: .blue,
+                   note: "最近 24 小时内收件箱新收到且尚未回复的邮件（不含已发、草稿、垃圾邮件、回收站、退信、DMARC 与自动回复）；点击查看列表。") {
+                crm.page = .inquiries; category = "24h 未回邮件"; stage = nil; board = false
+            }
             metric("今日回信封数", count: replyCount ?? 0, icon: "arrowshape.turn.up.left", color: Palette.mint, value: labels.replies, note: explanation) {
                 if !crm.checkingReplies { crm.refreshReplyCounts(mail, force: true) }
             }
             metric("今日首回询盘", count: inquiryCount, icon: "tray.full", color: Palette.mint, value: labels.inquiries,
-                   note: "按已核对的已发送记录判断首回。历史邮件不全时，可能还有尚未识别的此前回复。") {
+                   note: unverifiedFirst > 0 ? "含 \(unverifiedFirst) 条早于今日收到的询盘（按当前已同步发件记录与已关联发件邮件未见更早回信）。" :
+                       "今日第一次回复的询盘；已有历史回信的归入跟进。") {
                 crm.page = .inquiries; category = "今日首回询盘"; stage = nil
             }
-            metric("今日跟进", count: followupCount, icon: "calendar", color: atlasAmber, value: labels.followups,
-                   note: "今天到期的待办和今天再次回信的询盘，按询盘去重。") { crm.page = .followups }
-            metric("已报价", count: base.filter { $0.stage == .quoted }.count, icon: "doc.text", color: AtlasVisual.violet, dates: crm.data.quotes.filter { ids.contains($0.inquiry) }.compactMap(\.sentAt)) { crm.page = .inquiries; category = "已报价"; stage = nil }
+            metric("今日跟进", count: followupCount, icon: "calendar", color: atlasAmber, value: followupCount.formatted(),
+                   note: "客户已回复、我尚未回复的询盘（按询盘去重，近 7 天或未读）。") { crm.page = .followups }
+            metric("已报价", count: base.filter { $0.stage == .quoted }.count, icon: "doc.text", color: AtlasVisual.violet) { crm.page = .inquiries; category = "已报价"; stage = nil }
         }
+        .padding(1).background(hairline)
+        .clipShape(RoundedRectangle(cornerRadius: 10))
     }
-    private func metric(_ name: String, count: Int, icon: String, color: Color, dates: [Date] = [], value: String? = nil, note: String? = nil, action: @escaping () -> Void) -> some View {
-        let calendar = Calendar.current
-        let start = calendar.startOfDay(for: now)
-        let recent = dates.filter { $0 <= now }
-        let bins = (0..<14).map { index in
-            guard let day = calendar.date(byAdding: .day, value: index - 13, to: start) else { return 0 }
-            return recent.filter { calendar.isDate($0, inSameDayAs: day) }.count
-        }
-        let enoughHistory = bins.filter { $0 > 0 }.count > 1
+    private func metric(_ name: String, count: Int, icon: String, color: Color, value: String? = nil, note: String? = nil, action: @escaping () -> Void) -> some View {
+        let display = value ?? count.formatted()
+        let unit = ["今日回信封数", "24h 未回邮件"].contains(name) ? "封" : "条"
         return Button { index = 0; action() } label: {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    Image(systemName: icon).font(.system(size: 12, weight: .semibold)).foregroundStyle(color)
-                        .frame(width: 29, height: 29).background(color.opacity(0.115), in: RoundedRectangle(cornerRadius: 8))
-                    Text(name).font(.subheadline.weight(.medium)).lineLimit(1)
-                    Spacer(minLength: 0)
-                    Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                    .font(.system(size: 13, weight: .semibold)).foregroundStyle(color)
+                    .frame(width: 25, height: 25)
+                    .background(color.opacity(0.13), in: RoundedRectangle(cornerRadius: 6))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(name).font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.8)
+                    HStack(alignment: .firstTextBaseline, spacing: 3) {
+                        Text(display).font(.system(size: 25, weight: .semibold)).monospacedDigit()
+                            .lineLimit(1).minimumScaleFactor(0.64)
+                        if display.last?.isNumber == true {
+                            Text(unit).font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
                 }
-                HStack(alignment: .lastTextBaseline, spacing: 3) {
-                    Text(value ?? count.formatted()).font(.system(size: 34, weight: .semibold)).monospacedDigit()
-                        .lineLimit(1).minimumScaleFactor(0.55)
-                    Spacer(minLength: 0)
-                    if enoughHistory { AtlasTrace(values: bins, accent: color) }
-                }
-            }.padding(14)
-                .frame(maxWidth: .infinity)
-                .frame(height: 104, alignment: .leading)
-                .background(surface, in: RoundedRectangle(cornerRadius: Metrics.cardRadius))
-                .overlay(RoundedRectangle(cornerRadius: Metrics.cardRadius).strokeBorder(hairline))
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(height: 68)
+            .background(surface)
+            .contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityElement(children: .combine).help(note ?? name)
             .accessibilityHint(note ?? "")
     }
     private var filters: some View {
         VStack(alignment: .leading, spacing: 11) {
-            HStack {
-                ForEach(["全部询盘", "新询盘", "今日首回询盘", "已星标", "已报价", "已归档"], id: \.self) { tab in
-                    Button(tab) { category = tab; index = 0 }
+            HStack(spacing: 12) {
+                ScrollView(.horizontal) {
+                HStack(spacing: 13) {
+                ForEach(["全部询盘", "24h 未回邮件", "待回复", "今日首回询盘", "已星标", "已报价", "已归档"], id: \.self) { tab in
+                    Button(tab) {
+                        category = tab; index = 0
+                        if tab == "24h 未回邮件" || tab == "待回复" { stage = nil }
+                    }
                         .buttonStyle(.plain).foregroundStyle(category == tab ? atlasAccent : Color.secondary)
+                        .fixedSize()
                         .accessibilityAddTraits(category == tab ? .isSelected : [])
                 }
-                Spacer()
+                }.padding(.vertical, 3)
+                }.scrollIndicators(.hidden)
+                Spacer(minLength: 0)
                 Picker("视图", selection: $board) {
                     Label("列表", systemImage: "list.bullet").tag(false)
                     Label("看板", systemImage: "rectangle.split.3x1").tag(true)
                 }.pickerStyle(.segmented).labelsHidden().frame(width: 142)
+                    .disabled(category == "24h 未回邮件")
             }
             HStack {
                 Picker("阶段", selection: $stage) {
                     Text("全部").tag(AtlasStage?.none)
                     ForEach(AtlasStage.allCases) { Text($0.label).tag(Optional($0)) }
-                }.frame(maxWidth: 150)
+                }.frame(maxWidth: 150).disabled(category == "24h 未回邮件")
                 Picker("账号", selection: $account) {
                     Text("全部").tag("")
                     ForEach(mail.accounts.filter { crm.data.configuration.includes($0.id) }) { Text(mail.email(for: $0.id)).tag($0.id) }
@@ -1073,11 +1303,121 @@ struct AtlasDashboard: View {
              .onChange(of: country) { _, _ in index = 0 }
         }.padding(14).background(surface, in: RoundedRectangle(cornerRadius: Metrics.cardRadius))
     }
+    private func recentEmailList(availableWidth: CGFloat) -> some View {
+        let width = max(585, availableWidth)
+        let compact = width < 1010
+        let senderWidth = min(compact ? 172 : 210, max(130, width * 0.21))
+        let mailboxWidth = min(185, max(125, width * 0.16))
+        let rows = recentUnrepliedEmails
+        let sorted = sort == "最早" ? rows.sorted { $0.date < $1.date } : rows
+        let page = min(index, max(0, (sorted.count - 1) / 10))
+        let view = projection
+        return ScrollView(.horizontal) {
+            VStack(alignment: .leading, spacing: 0) {
+                if sorted.isEmpty {
+                    empty("近 24 小时没有未回复邮件", "新收到的收件箱邮件（排除退信、DMARC 与自动回复）会显示在这里。", icon: "checkmark.circle")
+                }
+                if !sorted.isEmpty {
+                    HStack(spacing: 9) {
+                        Text("发件人／邮箱").frame(width: senderWidth, alignment: .leading)
+                        Text("邮件主题／摘要").frame(minWidth: 160, maxWidth: .infinity, alignment: .leading)
+                        if !compact { Text("接收邮箱").frame(width: mailboxWidth, alignment: .leading) }
+                        Text("收到时间").frame(width: 96, alignment: .leading)
+                        Text("CRM 状态").frame(width: 78, alignment: .leading)
+                        Text("操作").frame(width: 68, alignment: .trailing)
+                    }
+                    .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    .padding(.horizontal, 12).frame(height: 34)
+                    Divider()
+                }
+                ForEach(Array(sorted.dropFirst(page * 10).prefix(10)), id: \.key) { msg in
+                    let linkedInquiry = (view.linksByKey[msg.key] ?? []).compactMap { crm.data.inquiry($0.inquiry) }.first
+                    let fromEmail = MailAddresses.extract(msg.fromAddress ?? "").first ?? MailAddresses.extract(msg.sender).first ?? ""
+                    let mailboxEmail = mail.email(for: msg.accountID)
+                    HStack(spacing: 9) {
+                        Button {
+                            crm.inquiryID = nil
+                            crm.opened = false
+                            mail.open(msg)
+                        } label: {
+                            HStack(spacing: 9) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(msg.sender.isEmpty ? (fromEmail.isEmpty ? "未知发件人" : fromEmail) : msg.sender)
+                                        .font(.subheadline.weight(.semibold)).lineLimit(1)
+                                    if !fromEmail.isEmpty && fromEmail.caseInsensitiveCompare(msg.sender) != .orderedSame {
+                                        Text(fromEmail).font(.caption).foregroundStyle(.secondary)
+                                            .lineLimit(1).truncationMode(.middle)
+                                    }
+                                    if compact && !mailboxEmail.isEmpty {
+                                        Text(mailboxEmail).font(.caption2).foregroundStyle(.secondary)
+                                            .lineLimit(1).truncationMode(.middle)
+                                    }
+                                }.frame(width: senderWidth, alignment: .leading)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(msg.subject.isEmpty ? "（无主题）" : msg.subject)
+                                        .font(.subheadline.weight(.medium)).lineLimit(1)
+                                    let snippet = msg.preview.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    if !snippet.isEmpty {
+                                        Text(snippet).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                    }
+                                }.frame(minWidth: 160, maxWidth: .infinity, alignment: .leading)
+                                if !compact {
+                                    Text(mailboxEmail.isEmpty ? msg.accountID : mailboxEmail)
+                                        .font(.caption).foregroundStyle(.secondary)
+                                        .lineLimit(1).truncationMode(.middle)
+                                        .frame(width: mailboxWidth, alignment: .leading)
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(AtlasBeijing.shortDateTime(msg.date))
+                                        .font(.system(size: 11, design: .monospaced)).lineLimit(1)
+                                    Text(AtlasBeijing.elapsedRecentText(since: msg.date, now: now))
+                                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                                }.frame(width: 96, alignment: .leading)
+                                Group {
+                                    if let linkedInquiry {
+                                        AtlasStageBadge(stage: linkedInquiry.stage)
+                                    } else {
+                                        Text("未建询盘")
+                                            .font(.caption.weight(.medium)).lineLimit(1)
+                                            .padding(.horizontal, 7).padding(.vertical, 3)
+                                            .foregroundStyle(.secondary)
+                                            .background(Palette.subtle, in: Capsule())
+                                    }
+                                }.frame(width: 78, alignment: .leading)
+                            }.contentShape(Rectangle())
+                        }.buttonStyle(.plain).help("打开原邮件")
+                        Group {
+                            if let linkedInquiry {
+                                Button("看询盘") { crm.inquiryID = linkedInquiry.id }
+                                    .buttonStyle(.bordered).controlSize(.small)
+                            } else {
+                                Button("转为询盘") { crm.intakeFromMessage(msg, mail: mail) }
+                                    .buttonStyle(.borderedProminent).controlSize(.small)
+                            }
+                        }.frame(width: 68, alignment: .trailing)
+                    }
+                    .padding(.horizontal, 12).frame(minHeight: compact ? 60 : 54)
+                    Divider().padding(.horizontal, 12)
+                }
+                if !sorted.isEmpty {
+                    HStack {
+                        Text("共 \(sorted.count) 封 · 第 \(page + 1) 页").foregroundStyle(.secondary)
+                        Spacer()
+                        Button("上一页") { index = page - 1 }.disabled(page == 0)
+                        Button("下一页") { index = page + 1 }.disabled((page + 1) * 10 >= sorted.count)
+                    }.padding(13)
+                }
+            }.frame(width: sorted.isEmpty ? max(0, availableWidth) : width)
+        }.background(surface, in: RoundedRectangle(cornerRadius: Metrics.cardRadius))
+            .overlay(RoundedRectangle(cornerRadius: Metrics.cardRadius).strokeBorder(hairline))
+    }
+
     private func list(availableWidth: CGFloat) -> some View {
-        let width = max(1220, availableWidth)
-        let nameWidth = min(150, max(110, width * 0.11))
-        let emailWidth = min(210, max(150, width * 0.15))
-        let companyWidth = min(200, max(120, width * 0.15))
+        let width = max(585, availableWidth)
+        let compact = width < 1010
+        let showReplyColumn = width >= 745
+        let customerWidth = min(compact ? 172 : 208, max(130, width * 0.20))
+        let companyWidth = min(175, max(120, width * 0.14))
         let rows = matches
         let page = min(index, max(0, (rows.count - 1) / 10))
         let view = projection
@@ -1086,26 +1426,23 @@ struct AtlasDashboard: View {
             VStack(alignment: .leading, spacing: 0) {
             if rows.isEmpty { empty(crm.loaded ? "没有符合条件的询盘" : "载入本地资料", "可从邮件阅读区转为询盘，或手动新建。", icon: "tray") }
             if !rows.isEmpty {
-                HStack(spacing: 12) {
+                HStack(spacing: 9) {
                     Color.clear.frame(width: 16)
-                    Color.clear.frame(width: 35)
-                    Text("客户姓名").frame(width: nameWidth, alignment: .leading)
-                    Text("客户邮箱").frame(width: emailWidth, alignment: .leading)
-                    Text("客户公司名称").frame(width: companyWidth, alignment: .leading)
-                    Text("询盘主题").frame(minWidth: 130, maxWidth: .infinity, alignment: .leading)
-                    Text("国家／地区").frame(width: 104, alignment: .leading)
-                    Text("询盘日期").frame(width: 86, alignment: .leading)
-                    Text("最新回复").frame(width: 96, alignment: .leading)
-                    Text("网站来源").frame(width: 82, alignment: .leading)
+                    Text(compact ? "客户／公司" : "客户／邮箱").frame(width: customerWidth, alignment: .leading)
+                    if !compact { Text("客户公司").frame(width: companyWidth, alignment: .leading) }
+                    Text("询盘主题").frame(minWidth: 114, maxWidth: .infinity, alignment: .leading)
+                    Text("国家／地区").frame(width: compact ? 72 : 90, alignment: .leading)
+                    Text(showReplyColumn ? "询盘日期" : "来信／回复").frame(width: 75, alignment: .leading)
+                    if showReplyColumn { Text("最新回复").frame(width: 78, alignment: .leading) }
                     Text("阶段").frame(width: 68, alignment: .leading)
-                    Color.clear.frame(width: 14)
+                    Color.clear.frame(width: 12)
                 }.font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                .padding(.leading, 16).padding(.trailing, 24).frame(height: 33)
+                .padding(.horizontal, 11).frame(height: 34)
                 Divider()
             }
             ForEach(Array(rows.dropFirst(page * 10).prefix(10))) { item in
                 let replyDate = lastReplyDate(for: item, view: view, sentByAccount: sentByAccount)
-                HStack(spacing: 12) {
+                HStack(spacing: 9) {
                     Button {
                         var next = item; next.starred.toggle()
                         let changed = next
@@ -1113,48 +1450,50 @@ struct AtlasDashboard: View {
                     } label: { Image(systemName: item.starred ? "star.fill" : "star").foregroundStyle(item.starred ? atlasAmber : Color.secondary) }
                     .buttonStyle(.plain).frame(width: 16).accessibilityLabel(item.starred ? "取消星标" : "添加星标")
                     Button { crm.inquiryID = item.id } label: {
-                        HStack(spacing: 12) {
-                            Text(String(item.customer.prefix(2)).uppercased()).font(.caption.bold()).frame(width: 35, height: 35)
-                                .foregroundStyle(atlasAccent).background(atlasAccent.opacity(0.12), in: Circle())
-                            let name = item.displayName
-                            Text(name.isEmpty ? "未识别姓名" : name).font(.subheadline.bold()).lineLimit(1)
-                                .foregroundStyle(name.isEmpty ? Color.secondary : Color.primary)
-                                .frame(width: nameWidth, alignment: .leading)
-                            Text(item.email.isEmpty ? "—" : item.email).font(.caption).lineLimit(1).truncationMode(.middle)
-                                .foregroundStyle(item.email.isEmpty ? Color.secondary : Color.primary)
-                                .frame(width: emailWidth, alignment: .leading)
-                            Text(item.company.isEmpty ? "—" : item.company).font(.subheadline).lineLimit(2)
-                                .foregroundStyle(item.company.isEmpty ? Color.secondary : Color.primary)
-                                .frame(width: companyWidth, alignment: .leading)
-                            Text(item.title).font(.subheadline.weight(.medium)).lineLimit(2)
-                                .frame(minWidth: 115, maxWidth: .infinity, alignment: .leading)
-                            AtlasRegionLabel(item: item, showEmpty: true)
-                                .font(.caption).frame(width: 104, alignment: .leading)
-                            Text(item.created, format: .dateTime.year().month(.twoDigits).day(.twoDigits))
-                                .font(.caption.monospacedDigit()).lineLimit(1).frame(width: 86, alignment: .leading)
+                        HStack(spacing: 9) {
+                            AtlasInquiryCustomerCell(row: item, compact: compact)
+                                .frame(width: customerWidth, alignment: .leading)
+                            if !compact {
+                                Text(item.company.isEmpty ? "—" : item.company)
+                                    .font(.subheadline).lineLimit(2)
+                                    .foregroundStyle(item.company.isEmpty ? Color.secondary : Color.primary)
+                                    .frame(width: companyWidth, alignment: .leading)
+                            }
                             VStack(alignment: .leading, spacing: 2) {
-                                if let replyDate {
-                                    Text(replyDate, format: .dateTime.year().month(.twoDigits).day(.twoDigits))
-                                        .font(.caption.monospacedDigit()).lineLimit(1)
-                                    Text(elapsedDaysText(since: replyDate))
-                                        .font(.caption2)
-                                        .foregroundStyle(isReplyStale(since: replyDate, item: item) ? atlasAmber : Color.secondary)
-                                        .lineLimit(1)
-                                } else {
-                                    Text("—").font(.caption).foregroundStyle(.secondary)
-                                    Text(elapsedDaysText(since: item.created))
-                                        .font(.caption2)
-                                        .foregroundStyle(isReplyStale(since: item.created, item: item) ? atlasAmber : Color.secondary)
-                                        .lineLimit(1)
+                                Text(item.displayTitle).font(.subheadline.weight(.medium)).lineLimit(2)
+                                Text(view.sources(item).joined(separator: " · "))
+                                    .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                            }.frame(minWidth: 114, maxWidth: .infinity, alignment: .leading)
+                            AtlasRegionLabel(item: item, showEmpty: true)
+                                .font(.caption).frame(width: compact ? 72 : 90, alignment: .leading)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(AtlasBeijing.shortDate(item.created))
+                                    .font(.system(size: 10, design: .monospaced)).lineLimit(1)
+                                if !showReplyColumn, let replyDate {
+                                    Text(AtlasBeijing.shortDate(replyDate))
+                                        .font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)
                                 }
-                            }.frame(width: 96, alignment: .leading)
-                            Text(view.sources(item).joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
-                                .lineLimit(1).truncationMode(.middle).frame(width: 82, alignment: .leading)
+                            }.frame(width: 75, alignment: .leading)
+                            if showReplyColumn {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    if let replyDate {
+                                        Text(AtlasBeijing.shortDate(replyDate, includeYear: false))
+                                            .font(.caption.monospacedDigit()).lineLimit(1)
+                                    } else {
+                                        Text("—").font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Text(elapsedDaysText(since: replyDate ?? item.created))
+                                        .font(.caption2)
+                                        .foregroundStyle(isReplyStale(since: replyDate ?? item.created, item: item) ? atlasAmber : Color.secondary)
+                                        .lineLimit(1)
+                                }.frame(width: 78, alignment: .leading)
+                            }
                             AtlasStageBadge(stage: item.stage).frame(width: 68, alignment: .leading)
-                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary).frame(width: 14, alignment: .trailing)
+                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                                .frame(width: 12, alignment: .trailing)
                         }.contentShape(Rectangle())
                     }.buttonStyle(.plain)
-                }.padding(.leading, 16).padding(.trailing, 24).frame(minHeight: 67)
+                }.padding(.horizontal, 11).frame(minHeight: compact ? 60 : 54)
                 Divider().padding(.leading, 27)
             }
             if !rows.isEmpty {
@@ -1180,7 +1519,7 @@ struct AtlasDashboard: View {
                             VStack(alignment: .leading, spacing: 8) {
                                 Button { crm.inquiryID = item.id } label: {
                                     VStack(alignment: .leading, spacing: 6) {
-                                        Text(item.title).font(.headline).lineLimit(2)
+                                        Text(item.displayTitle).font(.headline).lineLimit(2)
                                         AtlasCustomerLine(item: item)
                                     }.frame(maxWidth: .infinity, alignment: .leading)
                                 }.buttonStyle(.plain)
@@ -1215,107 +1554,220 @@ struct AtlasDashboard: View {
         let totalPages = max(1, (groups.count + pageSize - 1) / pageSize)
         let page = min(contactPage, totalPages - 1)
         let pageRows = Array(groups.dropFirst(page * pageSize).prefix(pageSize))
-        let width = max(880, availableWidth)
-        let nameWidth = min(210, max(135, width * 0.16))
-        let emailWidth = min(290, max(190, width * 0.24))
-        return VStack(alignment: .leading, spacing: 10) {
+        let width = max(580, availableWidth)
+        let contactWidth = min(290, max(150, width * 0.29))
+        let regionWidth = min(126, max(80, width * 0.14))
+        let dateWidth: CGFloat = width < 690 ? 85 : 105
+        let linkedCount = groups.reduce(0) { $0 + $1.inquiries.count }
+        return VStack(alignment: .leading, spacing: 0) {
             if groups.isEmpty {
                 empty("没有符合条件的客户", "可更改搜索条件，或从邮件创建询盘。", icon: "person.2")
             } else {
-                Text("共 \(groups.count) 位客户 · \(groups.reduce(0) { $0 + $1.inquiries.count }) 条询盘")
-                    .font(.caption).foregroundStyle(.secondary)
+                HStack {
+                    Label("客户目录", systemImage: "person.2").font(.headline)
+                    Spacer(minLength: 6)
+                    Text("\(groups.count.formatted()) 位客户 · \(linkedCount.formatted()) 条询盘")
+                        .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                }.padding(.horizontal, 14).padding(.vertical, 11)
+                Divider()
                 ScrollView(.horizontal) {
-                    VStack(alignment: .leading, spacing: 0) {
-                        HStack(spacing: 12) {
-                            Text("客户姓名").frame(width: nameWidth, alignment: .leading)
-                            Text("客户邮箱").frame(width: emailWidth, alignment: .leading)
-                            Text("客户公司名称").frame(minWidth: 180, maxWidth: .infinity, alignment: .leading)
-                            Text("国家／地区").frame(width: 110, alignment: .leading)
-                            Text("最近询盘").frame(width: 105, alignment: .leading)
-                            Text("询盘数").frame(width: 54, alignment: .trailing)
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        HStack(spacing: 10) {
+                            Text("联系人／邮箱").frame(width: contactWidth, alignment: .leading)
+                            Text("公司／官网").frame(minWidth: 98, maxWidth: .infinity, alignment: .leading)
+                            Text("国家／地区").frame(width: regionWidth, alignment: .leading)
+                            Text("最近询盘").frame(width: dateWidth, alignment: .leading)
+                            Text("询盘").frame(width: 37, alignment: .trailing)
                             Color.clear.frame(width: 14)
-                        }.font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                            .padding(.leading, 16).padding(.trailing, 24).frame(height: 36).accessibilityAddTraits(.isHeader)
+                        }.font(.caption.weight(.semibold)).foregroundStyle(Palette.secondaryText)
+                            .padding(.leading, 14).padding(.trailing, 24).frame(height: 32).background(Palette.subtle)
+                            .accessibilityAddTraits(.isHeader)
                         Divider()
                         ForEach(pageRows) { card in
-                            contactRow(card, nameWidth: nameWidth, emailWidth: emailWidth)
-                            Divider()
+                            contactRow(card, contactWidth: contactWidth, regionWidth: regionWidth, dateWidth: dateWidth)
+                            Divider().padding(.horizontal, 14)
                         }
-                        if groups.count > pageSize {
-                            HStack {
-                                Text("共 \(groups.count) 位客户 · 第 \(page + 1) / \(totalPages) 页").foregroundStyle(.secondary)
-                                Spacer()
-                                Button("上一页") { contactPage = max(0, page - 1) }.disabled(page == 0)
-                                Button("下一页") { contactPage = min(totalPages - 1, page + 1) }.disabled(page + 1 >= totalPages)
-                            }.padding(13)
-                        }
-                    }.frame(width: width)
-                }.background(surface, in: RoundedRectangle(cornerRadius: Metrics.cardRadius))
-                    .overlay(RoundedRectangle(cornerRadius: Metrics.cardRadius).strokeBorder(hairline))
+                    }
+                    // Use the scroll viewport, which accounts for the scrollbar and actual insets.
+                    .containerRelativeFrame(.horizontal, alignment: .leading) { viewport, _ in
+                        max(580, viewport)
+                    }
+                }
+                if groups.count > pageSize {
+                    HStack {
+                        Text("第 \(page + 1) / \(totalPages) 页").monospacedDigit().foregroundStyle(.secondary)
+                        Spacer()
+                        Button { selectedContact = nil; contactPage = max(0, page - 1) } label: {
+                            Image(systemName: "chevron.left").frame(minWidth: 18)
+                        }.help("上一页").accessibilityLabel("上一页").disabled(page == 0)
+                        Button { selectedContact = nil; contactPage = min(totalPages - 1, page + 1) } label: {
+                            Image(systemName: "chevron.right").frame(minWidth: 18)
+                        }.help("下一页").accessibilityLabel("下一页").disabled(page + 1 >= totalPages)
+                    }.font(.caption).padding(.horizontal, 14).padding(.vertical, 9)
+                }
             }
-        }
+        }.background(surface, in: RoundedRectangle(cornerRadius: Metrics.cardRadius))
+            .clipShape(RoundedRectangle(cornerRadius: Metrics.cardRadius))
+            .overlay { RoundedRectangle(cornerRadius: Metrics.cardRadius).strokeBorder(hairline).allowsHitTesting(false) }
     }
 
-    private func contactRow(_ card: AtlasContactCard, nameWidth: CGFloat, emailWidth: CGFloat) -> some View {
+    private func safeWebsiteURL(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let candidate = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
+        guard let components = URLComponents(string: candidate),
+              let scheme = components.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = components.host, host.contains("."),
+              components.user == nil, components.password == nil,
+              let url = components.url, Trust.outside(url) else { return nil }
+        return url
+    }
+
+    private func websiteDisplayLabel(_ url: URL) -> String {
+        let host = url.host ?? url.absoluteString
+        let path = url.path == "/" ? "" : url.path
+        return host + path
+    }
+
+    private func contactRow(_ card: AtlasContactCard, contactWidth: CGFloat, regionWidth: CGFloat, dateWidth: CGFloat) -> some View {
         let expanded = selectedContact == card.id
+        let identity = card.name.isEmpty ? card.email : card.name
+        let website = card.websites.lazy.compactMap { safeWebsiteURL($0) }.first
         return VStack(alignment: .leading, spacing: 0) {
-            Button { selectedContact = expanded ? nil : card.id } label: {
-                HStack(spacing: 12) {
-                    Text(card.name.isEmpty ? "未识别姓名" : card.name).font(.subheadline.bold()).lineLimit(1)
-                        .foregroundStyle(card.name.isEmpty ? Color.secondary : Color.primary)
-                        .frame(width: nameWidth, alignment: .leading)
-                    Text(card.email.isEmpty ? "—" : card.email).font(.caption).lineLimit(1).truncationMode(.middle)
-                        .foregroundStyle(card.email.isEmpty ? Color.secondary : Color.primary)
-                        .frame(width: emailWidth, alignment: .leading)
-                    Text(card.companies.first ?? "—").lineLimit(2).help(card.companies.joined(separator: " · "))
+            HStack(spacing: 10) {
+                Button { selectedContact = expanded ? nil : card.id } label: {
+                    HStack(spacing: 8) {
+                        Text(identity.isEmpty ? "?" : String(identity.prefix(2)).uppercased())
+                            .font(.system(size: 10, weight: .semibold)).foregroundStyle(atlasAccent)
+                            .frame(width: 27, height: 27)
+                            .background(atlasAccent.opacity(0.12), in: Circle())
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(card.name.isEmpty ? "未识别姓名" : card.name)
+                                .font(.subheadline.weight(.semibold)).lineLimit(1)
+                                .foregroundStyle(card.name.isEmpty ? Color.secondary : Color.primary)
+                            if !card.email.isEmpty {
+                                Text(card.email).font(.caption).foregroundStyle(.secondary)
+                                    .lineLimit(1).truncationMode(.middle)
+                            }
+                        }.help([card.name, card.email].filter { !$0.isEmpty }.joined(separator: "\n"))
+                    }.frame(width: contactWidth, alignment: .leading).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                    .accessibilityHint(expanded ? "收起客户资料" : "展开客户资料")
+                    .accessibilityAddTraits(expanded ? .isSelected : [])
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(card.companies.first ?? "—").font(.subheadline).lineLimit(1)
+                        .help(card.companies.joined(separator: " · "))
                         .foregroundStyle(card.companies.isEmpty ? Color.secondary : Color.primary)
-                        .frame(minWidth: 180, maxWidth: .infinity, alignment: .leading)
-                    VStack(alignment: .leading, spacing: 3) {
-                        AtlasRegionLabel(item: card.regions.first, showEmpty: true)
-                        if card.regions.count > 1 { Text("另 \(card.regions.count - 1) 个地区").foregroundStyle(.secondary) }
-                    }.font(.caption).frame(width: 110, alignment: .leading)
-                    if let first = card.inquiries.first {
-                        Text(first.created, format: .dateTime.year().month(.twoDigits).day(.twoDigits))
-                            .font(.caption.monospacedDigit()).frame(width: 105, alignment: .leading)
+                    if let website {
+                        Link(destination: website) {
+                            HStack(spacing: 3) {
+                                Text(websiteDisplayLabel(website)).lineLimit(1).truncationMode(.middle)
+                                Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .medium))
+                            }
+                            .font(.caption)
+                            .foregroundStyle(atlasAccent)
+                        }
+                        .help("打开官网：\(website.absoluteString)")
+                        .accessibilityLabel("打开官网 \(websiteDisplayLabel(website))")
                     }
-                    Text(card.inquiries.count.formatted()).monospacedDigit().frame(width: 54, alignment: .trailing)
-                    Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.caption)
-                        .foregroundStyle(.secondary).frame(width: 14, alignment: .trailing)
-                }.contentShape(Rectangle()).padding(.leading, 16).padding(.trailing, 24).frame(minHeight: 57)
-            }.buttonStyle(.plain)
+                }
+                .frame(minWidth: 98, maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture { selectedContact = expanded ? nil : card.id }
+                Button { selectedContact = expanded ? nil : card.id } label: {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            AtlasRegionLabel(item: card.regions.first, showEmpty: true)
+                            if card.regions.count > 1 { Text("另 \(card.regions.count - 1) 个地区").foregroundStyle(.secondary) }
+                        }.font(.caption).frame(width: regionWidth, alignment: .leading)
+                        Group {
+                            if let first = card.inquiries.first { atlasDirectoryDate(first.created) }
+                            else { Text("—").font(.caption).foregroundStyle(.secondary) }
+                        }.frame(width: dateWidth, alignment: .leading)
+                        Text(card.inquiries.count.formatted()).font(.subheadline.monospacedDigit())
+                            .frame(width: 37, alignment: .trailing)
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.caption.weight(.semibold))
+                            .foregroundStyle(expanded ? atlasAccent : Palette.secondaryText)
+                            .frame(width: 14, alignment: .center).accessibilityHidden(true)
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                    .accessibilityHint(expanded ? "收起客户资料" : "展开客户资料")
+                    .accessibilityAddTraits(expanded ? .isSelected : [])
+            }.padding(.leading, 14).padding(.trailing, 24).frame(minHeight: 54)
+                .background(expanded ? atlasAccent.opacity(0.09) : Color.clear)
             if expanded {
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 9) {
+                    if !card.email.isEmpty { contactFacts("邮箱", [card.email]) }
                     contactFacts("联系人", card.names)
                     contactFacts("公司", card.companies)
                     contactFacts("职位", card.titles)
                     contactFacts("电话／WhatsApp", card.phones)
-                    contactFacts("公司网站", card.websites)
+                    contactWebsiteFacts("公司网站", card.websites)
                     if !card.regions.isEmpty {
-                        HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 4) {
                             ForEach(card.regions) { AtlasRegionLabel(item: $0) }
                         }.font(.caption)
                     }
                     Divider()
+                    Text("关联询盘").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                     ForEach(card.inquiries) { row in
                         Button { crm.inquiryID = row.id } label: {
-                            HStack {
-                                Image(systemName: "tray")
-                                Text(row.title).lineLimit(2)
-                                Spacer(minLength: 8)
-                                Text(row.created, style: .date).foregroundStyle(.secondary)
+                            HStack(spacing: 8) {
+                                Image(systemName: "tray").foregroundStyle(atlasAccent)
+                                Text(row.displayTitle).lineLimit(2)
+                                Spacer(minLength: 6)
+                                atlasDirectoryDate(row.created).foregroundStyle(.secondary)
                                 AtlasStageBadge(stage: row.stage)
-                                Image(systemName: "chevron.right").foregroundStyle(.secondary)
-                            }.padding(.vertical, 5).contentShape(Rectangle())
+                                Image(systemName: "chevron.right").foregroundStyle(.secondary).accessibilityHidden(true)
+                            }.padding(.vertical, 4).contentShape(Rectangle())
                         }.buttonStyle(.plain).help("打开询盘，可编辑客户资料")
                     }
-                }.padding(16).background(Palette.subtle)
+                }.padding(.horizontal, 14).padding(.vertical, 12).background(Palette.subtle)
             }
         }
     }
 
-    @ViewBuilder private func contactFacts(_ label: String, _ values: [String]) -> some View {
-        if !values.isEmpty { Text(label + "：" + values.joined(separator: " · ")).font(.caption).textSelection(.enabled) }
+    private func atlasDirectoryDate(_ date: Date) -> some View {
+        let calendar = AtlasBeijing.calendar
+        let value = date.formatted(Date.FormatStyle(date: .numeric, time: .omitted, locale: Locale(identifier: "zh_CN"),
+                                                    calendar: calendar, timeZone: calendar.timeZone))
+        return Text(value).font(.caption.monospacedDigit()).lineLimit(1)
     }
+
+    @ViewBuilder private func contactWebsiteFacts(_ label: String, _ values: [String]) -> some View {
+        if !values.isEmpty {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text(label).foregroundStyle(.secondary).frame(width: 90, alignment: .leading)
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(values, id: \.self) { raw in
+                        if let url = safeWebsiteURL(raw) {
+                            Link(destination: url) {
+                                HStack(spacing: 3) {
+                                    Text(websiteDisplayLabel(url)).lineLimit(1).truncationMode(.middle)
+                                    Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .medium))
+                                }
+                                .foregroundStyle(atlasAccent)
+                            }
+                            .help("打开官网：\(url.absoluteString)")
+                        } else {
+                            Text(raw).textSelection(.enabled)
+                        }
+                    }
+                }
+            }.font(.caption)
+        }
+    }
+
+    @ViewBuilder private func contactFacts(_ label: String, _ values: [String]) -> some View {
+        if !values.isEmpty {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text(label).foregroundStyle(.secondary).frame(width: 90, alignment: .leading)
+                Text(values.joined(separator: " · ")).textSelection(.enabled)
+            }.font(.caption)
+        }
+    }
+
     private var messages: some View {
         let rows = Dictionary(uniqueKeysWithValues: scope.map { ($0.id, $0) })
         let view = projection
@@ -1338,97 +1790,162 @@ struct AtlasDashboard: View {
             guard let row = ids[task.inquiry] else { return false }
             return AtlasCRMIndex.matches(crm.search, row.searchFields + view.sources(row) + [task.title])
         }.sorted { $0.due < $1.due }
-        let day = Calendar.current.startOfDay(for: now)
+        let calendar = AtlasBeijing.calendar
+        let day = calendar.startOfDay(for: now)
+        let open = rows.filter { !$0.done && ids[$0.inquiry]?.active == true }
+        let overdue = open.filter { $0.due < day }
+        let today = open.filter { calendar.isDate($0.due, inSameDayAs: now) }
+        let upcoming = open.filter { $0.due >= day && !calendar.isDate($0.due, inSameDayAs: now) }
+        let paused = rows.filter { !$0.done && ids[$0.inquiry]?.active != true }
+        let completed = rows.filter(\.done).reversed()
+        let awaitingMap = crm.cachedAwaitingFollowups
+        let awaitingRows = scope.filter { $0.active && awaitingMap[$0.id] != nil && view.matches(crm.search, row: $0) }
+            .sorted { lhs, rhs in
+                let a = awaitingMap[lhs.id]!, b = awaitingMap[rhs.id]!
+                if a.unread != b.unread { return a.unread }
+                return a.date > b.date
+            }
         let repliedIDs = followupRepliesToday
         let sentFollowups = scope.filter { !$0.archived && repliedIDs.contains($0.id) && view.matches(crm.search, row: $0) }
             .sorted { $0.created > $1.created }
-        let open = rows.filter { !$0.done && crm.data.inquiry($0.inquiry)?.active == true }
-        return VStack(alignment: .leading, spacing: 16) {
-            if rows.isEmpty && sentFollowups.isEmpty { empty("暂无跟进", "再次回复询盘会出现在这里，也可以手动安排跟进。", icon: "calendar") }
-            if !sentFollowups.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("今日已回信跟进").font(.headline)
-                    ForEach(sentFollowups) { row in
-                        Button { crm.inquiryID = row.id } label: {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(row.title.isEmpty ? row.customer : row.title).lineLimit(1)
-                                    AtlasCustomerLine(item: row)
-                                }
-                                Spacer()
-                                Label("已回信", systemImage: "arrowshape.turn.up.left").foregroundStyle(.secondary)
-                                Image(systemName: "chevron.right").foregroundStyle(.secondary)
-                            }.padding(12).background(surface, in: RoundedRectangle(cornerRadius: 9))
-                                .contentShape(Rectangle())
-                        }.buttonStyle(.plain)
-                    }
+        return LazyVStack(alignment: .leading, spacing: 12) {
+            if rows.isEmpty && sentFollowups.isEmpty && awaitingRows.isEmpty {
+                empty("暂无跟进", "客户回复后待你回信的询盘会出现在这里，也可以从询盘详情手动安排跟进。", icon: "calendar")
+            } else {
+                if !open.isEmpty || !awaitingRows.isEmpty {
+                    HStack(alignment: .top, spacing: 0) {
+                        atlasTaskFigure("待我回信", value: awaitingRows.count, icon: "envelope.badge", tint: atlasAmber)
+                        Divider().frame(height: 33)
+                        atlasTaskFigure("已逾期", value: overdue.count, icon: "exclamationmark.circle", tint: atlasAmber)
+                        Divider().frame(height: 33)
+                        atlasTaskFigure("今日待办", value: today.count, icon: "calendar", tint: atlasAccent)
+                        Divider().frame(height: 33)
+                        atlasTaskFigure("即将到期", value: upcoming.count, icon: "clock", tint: AtlasVisual.cobalt)
+                    }.padding(.vertical, 10).modifier(AtlasFollowupPanel(surface: surface, border: hairline))
                 }
-            }
-            taskSection("已逾期", open.filter { $0.due < day })
-            taskSection("今日待办", open.filter { followupDueToday($0) })
-            taskSection("即将到期", open.filter { $0.due >= day && !Calendar.current.isDate($0.due, inSameDayAs: now) })
-            taskSection("已完成", rows.filter(\.done))
-            taskSection("已暂停", rows.filter { !$0.done && crm.data.inquiry($0.inquiry)?.active != true })
-        }
-    }
-    private func taskSection(_ label: String, _ rows: [AtlasFollowup]) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if !rows.isEmpty { Text(label).font(.headline) }
-            ForEach(rows) { task in
-                Button { crm.inquiryID = task.inquiry } label: {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(task.title)
-                            if let row = crm.data.inquiry(task.inquiry) { AtlasCustomerLine(item: row) }
+                if !awaitingRows.isEmpty {
+                    VStack(alignment: .leading, spacing: 0) {
+                        atlasTaskHeading("待我回信（客户已回复）", count: awaitingRows.count, icon: "envelope.badge", tint: atlasAmber)
+                        Divider()
+                        ForEach(awaitingRows) { row in
+                            let pending = awaitingMap[row.id]!
+                            Button { crm.inquiryID = row.id } label: {
+                                HStack(spacing: 10) {
+                                    if pending.unread {
+                                        Circle().fill(atlasAccent).frame(width: 7, height: 7)
+                                    }
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(row.displayTitle).font(.subheadline.weight(.medium)).lineLimit(2)
+                                        AtlasCustomerLine(item: row)
+                                    }
+                                    Spacer(minLength: 6)
+                                    VStack(alignment: .trailing, spacing: 2) {
+                                        Text(pending.unread ? "客户新回信（未读）" : "客户已回信")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(pending.unread ? atlasAmber : Palette.secondaryText)
+                                        Text(AtlasBeijing.shortDate(pending.date, includeYear: false))
+                                            .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                                    }
+                                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary).accessibilityHidden(true)
+                                }.padding(.horizontal, 14).padding(.vertical, 8)
+                                    .frame(minHeight: 49).contentShape(Rectangle())
+                            }.buttonStyle(.plain).accessibilityHint("打开对应询盘")
+                            if row.id != awaitingRows.last?.id { Divider().padding(.horizontal, 14) }
                         }
-                        Spacer(); Text(task.due, style: .date).foregroundStyle(.secondary); Image(systemName: "chevron.right")
-                    }.contentShape(Rectangle())
-                        .padding(12).background(surface, in: RoundedRectangle(cornerRadius: 9))
-                }.buttonStyle(.plain)
+                    }.modifier(AtlasFollowupPanel(surface: surface, border: hairline))
+                }
+                taskSection("已逾期", overdue, icon: "exclamationmark.circle", tint: atlasAmber)
+                taskSection("今日待办", today, icon: "calendar", tint: atlasAccent)
+                taskSection("即将到期", upcoming, icon: "clock", tint: AtlasVisual.cobalt)
+                if !sentFollowups.isEmpty {
+                    VStack(alignment: .leading, spacing: 0) {
+                        atlasTaskHeading("今日已回信跟进", count: sentFollowups.count, icon: "arrowshape.turn.up.left", tint: Palette.mint)
+                        Divider()
+                        ForEach(sentFollowups) { row in
+                            Button { crm.inquiryID = row.id } label: {
+                                HStack(spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(row.displayTitle).font(.subheadline.weight(.medium)).lineLimit(2)
+                                        AtlasCustomerLine(item: row)
+                                    }
+                                    Spacer(minLength: 6)
+                                    Text("已回信").font(.caption.weight(.semibold)).foregroundStyle(Palette.secondaryText)
+                                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary).accessibilityHidden(true)
+                                }.padding(.horizontal, 14).padding(.vertical, 8)
+                                    .frame(minHeight: 49).contentShape(Rectangle())
+                            }.buttonStyle(.plain).accessibilityHint("打开对应询盘")
+                            if row.id != sentFollowups.last?.id { Divider().padding(.horizontal, 14) }
+                        }
+                    }.modifier(AtlasFollowupPanel(surface: surface, border: hairline))
+                }
+                taskSection("已暂停", paused, icon: "pause.circle", tint: Palette.secondaryText)
+                taskSection("已完成", Array(completed), icon: "checkmark.circle", tint: Palette.secondaryText)
             }
         }
     }
+
+    private func atlasTaskFigure(_ label: String, value: Int, icon: String, tint: Color) -> some View {
+        HStack(spacing: 7) {
+            Image(systemName: icon).font(.system(size: 12, weight: .semibold)).foregroundStyle(tint)
+                .frame(width: 23, height: 23).background(tint.opacity(0.11), in: RoundedRectangle(cornerRadius: 6))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(label).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Text(value.formatted()).font(.title3.weight(.semibold).monospacedDigit()).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }.padding(.horizontal, 10).frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .combine)
+    }
+
+    private func atlasTaskHeading(_ label: String, count: Int, icon: String, tint: Color) -> some View {
+        HStack(spacing: 7) {
+            Label(label, systemImage: icon).font(.subheadline.weight(.semibold))
+                .labelStyle(AtlasFollowupSectionLabelStyle(tint: tint))
+            Spacer()
+            Text(count.formatted()).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+        }.padding(.horizontal, 14).padding(.vertical, 10).background(Palette.subtle)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    @ViewBuilder
+    private func taskSection(_ label: String, _ rows: [AtlasFollowup], icon: String, tint: Color) -> some View {
+        if !rows.isEmpty {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                atlasTaskHeading(label, count: rows.count, icon: icon, tint: tint)
+                Divider()
+                ForEach(rows) { task in
+                    Button { crm.inquiryID = task.inquiry } label: {
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(task.title).font(.subheadline.weight(.medium)).lineLimit(2)
+                                if let row = crm.data.inquiry(task.inquiry) { AtlasCustomerLine(item: row) }
+                            }
+                            Spacer(minLength: 6)
+                            atlasDirectoryDate(task.due).foregroundStyle(Palette.secondaryText)
+                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary).accessibilityHidden(true)
+                        }.padding(.horizontal, 14).padding(.vertical, 8).frame(minHeight: 49)
+                            .contentShape(Rectangle())
+                    }.buttonStyle(.plain).accessibilityHint("打开对应询盘")
+                    if task.id != rows.last?.id { Divider().padding(.horizontal, 14) }
+                }
+            }.modifier(AtlasFollowupPanel(surface: surface, border: hairline))
+        }
+    }
+
     private func statistics(columns: Int) -> some View {
         let active = statisticsScope.filter { !$0.archived }
-        let countries = Dictionary(grouping: active.filter { !$0.country.isEmpty }, by: \.country)
         let ids = Set(active.map(\.id))
-        let delivered = crm.data.quotes.filter { ids.contains($0.inquiry) && $0.sentAt != nil }
-        let latest = Dictionary(grouping: delivered, by: \.number).values.compactMap { $0.max { $0.version < $1.version } }
-        let values = Dictionary(grouping: latest, by: \.currency)
-        return VStack(alignment: .leading, spacing: 17) {
+        return VStack(alignment: .leading, spacing: 15) {
             metrics(columns: columns)
-            if !values.isEmpty { Text("已发报价 · 按币种").font(.headline) }
-            ForEach(values.keys.sorted(), id: \.self) { currency in
-                if let rows = values[currency], let first = rows.first {
-                    Button { crm.page = .quotes } label: {
-                        HStack { Text(first.formatted(rows.reduce(Decimal.zero) { $0 + $1.total })); Spacer(); Text("\(rows.count) 份报价") }
-                            .padding(12).background(surface, in: RoundedRectangle(cornerRadius: 9))
-                    }.buttonStyle(.plain)
-                }
-            }
-            if !countries.isEmpty { Text("询盘地区").font(.headline) }
-            ForEach(countries.keys.sorted(), id: \.self) { region in
-                Button { country = region; stage = nil; category = "全部询盘"; crm.page = .inquiries; index = 0 } label: {
-                    HStack {
-                        if let flag = AtlasCountryBadge.flag(region) { Text(flag).accessibilityHidden(true) }
-                        Text(region)
-                        Spacer()
-                        let samples = countries[region] ?? []
-                        Text(samples.count.formatted())
-                    }
-                        .padding(12).background(surface, in: RoundedRectangle(cornerRadius: 9))
-                }.buttonStyle(.plain)
-            }
-            Text("销售阶段").font(.headline)
-            ForEach(AtlasStage.allCases) { item in
-                let count = active.filter { $0.stage == item }.count
-                Button {
+            AtlasSalesOverview(inquiries: active, quotes: crm.data.quotes.filter { ids.contains($0.inquiry) },
+                showQuotes: { crm.page = .quotes },
+                chooseCountry: { region in
+                    country = region; stage = nil; category = "全部询盘"; crm.page = .inquiries; index = 0
+                },
+                chooseStage: { item in
                     crm.page = .inquiries; category = "全部询盘"; stage = item; index = 0
-                } label: {
-                    HStack { AtlasStageBadge(stage: item); Spacer(); Text(count.formatted()).monospacedDigit() }
-                        .padding(12).background(surface, in: RoundedRectangle(cornerRadius: 9))
-                }.buttonStyle(.plain)
-            }
+                })
         }
     }
     private func empty(_ title: String, _ subtitle: String, icon: String) -> some View {
@@ -1451,10 +1968,37 @@ struct AtlasMark: Shape {
     }
 }
 
+private struct AtlasInquiryCustomerCell: View {
+    let row: AtlasInquiry
+    let compact: Bool
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Text(String(row.customer.prefix(2)).uppercased())
+                .font(.system(size: 10, weight: .semibold))
+                .frame(width: 27, height: 27)
+                .foregroundStyle(atlasAccent)
+                .background(atlasAccent.opacity(0.12), in: Circle())
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(row.displayName.isEmpty ? "未识别姓名" : row.displayName)
+                    .font(.subheadline.weight(.semibold)).lineLimit(1)
+                if !row.email.isEmpty {
+                    Text(row.email).font(.caption).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                }
+                if compact && !row.company.isEmpty {
+                    Text(row.company).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }.accessibilityElement(children: .combine)
+    }
+}
+
 struct AtlasStageBadge: View {
     let stage: AtlasStage
     @Environment(\.colorScheme) private var scheme
-    private var color: Color { scheme == .dark ? AtlasVisual.lightBlue : AtlasVisual.stage(stage) }
+    private var color: Color { AtlasVisual.stageInk(stage, dark: scheme == .dark) }
     var body: some View {
         Label(stage.label, systemImage: stage == .won ? "checkmark" : "circle.fill")
             .labelStyle(AtlasStageLabelStyle()).font(.caption.weight(.semibold)).lineLimit(1).fixedSize()

@@ -22,17 +22,18 @@ func runAtlasImportTests(_ check: (Bool, String) -> Void) {
     \(body)
     """
     do {
-        var first = try AtlasImport.parseRFC(Data(raw.utf8))
+        let fixtureSources = ["rumtoo.com", "energycle.com"]
+        var first = try AtlasImport.parseRFC(Data(raw.utf8), knownSources: fixtureSources)
         check(first.title == "PET bottle pre-washer" && first.item.name == "Lina Park" &&
               first.item.email == "lina@buyer.example" && first.item.capacity == "500 kg/h" &&
               first.item.source == "rumtoo.com", "EML restores actual customer, subject, capacity and source")
         check(!first.valid && !first.proposal.conflict, "Review required even if the address is unambiguous")
         check(first.sender.contains("no-reply@forms.example") && first.recipient == "sales@inbox.example",
               "System sender and actual mailbox are distinct preview fields")
-        let same = try AtlasImport.paste(raw)
+        let same = try AtlasImport.paste(raw, knownSources: fixtureSources)
         check(first.proposal.account == AtlasImport.externalAccount &&
               first.proposal.key == same.proposal.key, "Raw paste and EML import share exact identity")
-        var second = try AtlasImport.paste(body.replacingOccurrences(of: "www.rumtoo.com", with: "energycle.com"))
+        var second = try AtlasImport.paste(body.replacingOccurrences(of: "www.rumtoo.com", with: "energycle.com"), knownSources: fixtureSources)
         check(second.title == first.title && second.item.source == "energycle.com" &&
               second.proposal.key != first.proposal.key, "Cross-site form remains an independent submission")
         second.destination = first.item.id

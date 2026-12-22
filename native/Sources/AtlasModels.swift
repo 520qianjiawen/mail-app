@@ -79,6 +79,7 @@ struct AtlasInquiry: Identifiable, Codable, Sendable {
     var starred = false, archived = false
     var created = Date()
     var customer: String { [company, name, email].first { !$0.isEmpty } ?? "未命名客户" }
+    var displayTitle: String { AtlasIntake.isGenericFormTitle(title) ? "未提取到询盘主题" : title }
     var active: Bool { !archived && !stage.closed }
 }
 
@@ -86,6 +87,7 @@ struct AtlasLink: Identifiable, Codable, Sendable {
     var id: String { key }
     let key: String, account: String, stableID: String, inquiry: UUID, source: String, url: String
     let subject: String, date: Date
+    var rfcMessageID: String? = nil
 }
 struct AtlasFollowup: Identifiable, Codable, Sendable {
     var id = UUID()
@@ -346,7 +348,11 @@ extension AtlasInquiry {
 
 struct AtlasCRMIndex {
     let linksByInquiry: [UUID: [AtlasLink]]
-    init(_ data: AtlasData) { linksByInquiry = Dictionary(grouping: data.links, by: \.inquiry) }
+    let linksByKey: [String: [AtlasLink]]
+    init(_ data: AtlasData) {
+        linksByInquiry = Dictionary(grouping: data.links, by: \.inquiry)
+        linksByKey = Dictionary(grouping: data.links, by: \.key)
+    }
     func sources(_ row: AtlasInquiry) -> [String] {
         var seen = Set<String>()
         return ([row.source] + (linksByInquiry[row.id] ?? []).map(\.source))

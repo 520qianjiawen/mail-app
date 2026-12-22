@@ -15,11 +15,18 @@ struct AtlasConfiguration: Codable, Sendable, Equatable {
         var autoIntakeSince: Date?
     }
 
-    var sources = ["energycle.com", "rumtoo.com", "recyclemachine.net"].map { Source(domain: $0) }
+    var sources: [Source] = []
     var mailboxes: [String: Mailbox] = [:]
+    /// Optional industry/product keywords used to shortlist potential inquiry emails.
+    var productKeywords: [String]? = nil
     static let externalAccountID = "atlas-external-import"
 
     var sourceNames: [String] { sources.filter(\.active).map(\.domain) }
+    var activeProductKeywords: [String] {
+        (productKeywords ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
 
     func includes(_ accountID: String) -> Bool {
         accountID == Self.externalAccountID || mailboxes[accountID]?.included == true
@@ -67,17 +74,51 @@ struct AtlasConfiguration: Codable, Sendable, Equatable {
         return best?.0
     }
 
+    private static let publicMailDomains: Set<String> = [
+        "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "msn.com",
+        "icloud.com", "me.com", "mac.com", "yahoo.com", "yahoo.co.uk", "yahoo.co.jp", "ymail.com",
+        "qq.com", "foxmail.com", "163.com", "126.com", "yeah.net", "sina.com", "sina.cn",
+        "sohu.com", "aliyun.com", "zoho.com", "zoho.com.cn", "zoho.eu", "zoho.in", "zohomail.com",
+        "proton.me", "protonmail.com", "aol.com", "mail.com", "gmx.com", "gmx.de", "web.de",
+        "yandex.com", "yandex.ru", "mail.ru"
+    ]
+
+    /// Extracts the company domain from a mailbox address, skipping common public webmail hosts.
+    static func businessDomain(fromEmail raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let at = trimmed.lastIndex(of: "@") else { return nil }
+        let candidate = String(trimmed[trimmed.index(after: at)...])
+        guard let domain = hostname(candidate), !publicMailDomains.contains(domain) else { return nil }
+        return domain
+    }
+
+    func effectiveSourceNames(extraDomains: Set<String>) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for domain in sourceNames + extraDomains.sorted() {
+            let lower = domain.lowercased()
+            if seen.insert(lower).inserted { result.append(lower) }
+        }
+        return result
+    }
+
     /// Explicit form hostname wins. A present but unrecognized or inactive
     /// source deliberately stays unknown rather than being reassigned.
-    func category(submission: String, mailbox: String?, original: String) -> String {
+    func category(submission: String, mailbox: String?, original: String, extraDomains: Set<String> = []) -> String {
         if !submission.isEmpty {
             guard let url = URLComponents(string: submission),
                   ["https", "http"].contains(url.scheme?.lowercased() ?? ""),
                   url.user == nil, url.password == nil, let raw = url.host,
-                  let host = Self.hostname(raw),
-                  let site = source(for: host), site.active
+                  let host = Self.hostname(raw)
             else { return AtlasIntake.unknown }
-            return site.domain
+            if let site = source(for: host) {
+                return site.active ? site.domain : AtlasIntake.unknown
+            }
+            if let inferred = extraDomains.filter({ host == $0 || host.hasSuffix("." + $0) })
+                .max(by: { $0.count < $1.count }) {
+                return inferred
+            }
+            return AtlasIntake.unknown
         }
         if let mailbox, includes(mailbox) {
             let matches = sources.filter { $0.active && $0.accountIDs.contains(mailbox) }
@@ -111,6 +152,22 @@ struct AtlasConfiguration: Codable, Sendable, Equatable {
                   mailbox.autoIntakeSince?.timeIntervalSinceReferenceDate.isFinite ?? true
             else { throw AtlasConfigurationError.invalid }
         }
+        if let rawKeywords = normalized.productKeywords {
+            var seen = Set<String>()
+            var cleaned: [String] = []
+            for raw in rawKeywords {
+                let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if value.isEmpty { continue }
+                guard value.count <= 80, value.rangeOfCharacter(from: .controlCharacters) == nil else {
+                    throw AtlasConfigurationError.invalid
+                }
+                if seen.insert(value.lowercased()).inserted {
+                    cleaned.append(value)
+                }
+            }
+            guard cleaned.count <= 100 else { throw AtlasConfigurationError.invalid }
+            normalized.productKeywords = cleaned.isEmpty ? nil : cleaned
+        }
         return normalized
     }
 
@@ -122,5 +179,5 @@ struct AtlasConfiguration: Codable, Sendable, Equatable {
 
 enum AtlasConfigurationError: LocalizedError {
     case invalid
-    var errorDescription: String? { "请检查站点域名、别名是否有效且不重复，以及邮箱范围设置。" }
+    var errorDescription: String? { "请检查站点域名、别名是否有效且不重复，以及关键词与邮箱范围设置。" }
 }

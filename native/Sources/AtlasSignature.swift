@@ -54,11 +54,11 @@ struct AtlasSignature: Sendable {
             if let role = capture(line, #"^(?:job title|title|position|role|cargo|poste|职位|职务|직책)\s*[:：]\s*(.+)$"#) {
                 set(.title, role, on: line)
             }
-            if let number = capture(line, #"^(?:tel(?:ephone)?|phone|office phone|direct|office|work cell|cell|mobile|whats\s?app|téléphone|teléfono|telefone|电话|手机|연락처)\s*[:：.\s-]+\s*(\+?[0-9(][0-9+().\s-]{6,27}(?:(?:x|ext\.?)\s*[0-9]{1,6})?)\s*$"#),
-               (7...19).contains(number.filter(\.isNumber).count) { set(.phone, number, on: line) }
+            if let number = extractPhone(from: line) { set(.phone, number, on: line) }
 
             let pieces = line.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
             for piece in pieces {
+                if let number = extractPhone(from: piece) { set(.phone, number, on: line) }
                 if let u = match(piece, #"(?:https?://|www\.)[a-z0-9][a-z0-9.\-]+\.[a-z]{2,}(?:/[^\s|<>]*)?"#) {
                     let hostString = u.lowercased().hasPrefix("www.") ? "https://\(u)" : u
                     if let url = URLComponents(string: hostString), let host = url.host, host.contains("."),
@@ -73,7 +73,7 @@ struct AtlasSignature: Sendable {
                     if match(piece, #"(?:\b(?:inc\.?|llc|ltd\.?|limited|corp\.?|corporation|gmbh|ag|s\.?r\.?l\.?|s\.?a\.?|pty(?:\s+ltd)?)|有限公司|股份公司|株式会社|주식회사)[,.\s]*$"#) != nil,
                        piece.split(separator: " ").count > 1 || piece.contains("公司") || piece.contains("株式会社") {
                         set(.company, piece, on: line)
-                    } else if match(piece, #"(?:\b(?:manager|director|president|engineer|specialist|coordinator|supervisor|officer|founder|owner|lead|ceo|cfo|cto|head of|gerente|diretor|directeur|responsable|ingeniero|leiter)\b|经理|总监|董事|工程师|负责人|팀장|대표)"#) != nil,
+                    } else if match(piece, #"(?:\b(?:manager|director|president|engineer|specialist|coordinator|coordinadora?|supervisor|officer|founder|owner|lead|ceo|cfo|cto|head of|gerente|diretor|directeur|responsable|ingeniero|leiter|comprador[a]?|buyer)\b|经理|总监|董事|工程师|负责人|팀장|대표)"#) != nil,
                               piece.split(separator: " ").count <= 9 {
                         set(.title, piece, on: line)
                     }
@@ -84,11 +84,37 @@ struct AtlasSignature: Sendable {
     }
 
     static func historyMarker(_ line: String) -> Bool {
-        line.hasPrefix(">") || match(line, #"^(?:[-_]{2,}\s*(?:original|forwarded|转发|原始)|begin forwarded message\b|on .+ wrote:|le .+ a écrit\s*:|el .+ escribió\s*:|am .+ schrieb .+:|(?:from|发件人|寄件者)\s*[:：].*(@|<)|visitor information\b)"#) != nil
+        line.hasPrefix(">") || match(line, #"^(?:[-_]{2,}\s*(?:original|forwarded|转发|原始)|begin forwarded message\b|on .+ wrote:|le .+ a écrit\s*:|el .+ escribió\s*:|am .+ schrieb .+:|(?:from|de|von|da|van|发件人|寄件者)\s*[:：].*(@|<)|visitor information\b)"#) != nil
     }
 
+    private static let singleClosePattern = #"^(?:--|(?:best(?: regards| wishes)?|kind(?:est)? regards|warm(?:est)? regards|regards|rgds|br|sincerely|cordially|thank you|many thanks|thanks(?: again| (?:&|and) regards)?|cheers|cordialement|saludos(?: cordiales)?|un saludo|atte\.?|atentamente|mit freundlichen grüßen|mit freundlichem gruß|viele grüße|mfg|cumprimentos|saudações|obrigad[oa]|grazie|cordiali saluti|saygılarıml?a?|groeten|met vriendelijke groet|敬上|谨上|此致(?:敬礼)?|顺祝商祺|祝好|谢谢|감사합니다)[,，.。!！:：\s]*)$"#
+
     private static func closeLine(_ line: String) -> Bool {
-        match(line, #"^(?:--|(?:best(?: regards| wishes)?|kind regards|warm regards|regards|sincerely|cordially|thank you|many thanks|thanks(?: again)?|cheers|cordialement|saludos(?: cordiales)?|atentamente|mit freundlichen grüßen|mfg|cumprimentos|obrigad[oa]|grazie|敬上|谨上|此致|谢谢|감사합니다)[,，.。!！:：\s]*)$"#) != nil
+        if match(line, singleClosePattern) != nil { return true }
+        guard line.contains("/"), line.count <= 80, !line.contains("@"), !line.contains("://") else { return false }
+        let parts = line.components(separatedBy: "/").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard parts.count >= 2, parts.count <= 4, parts.allSatisfy({ $0.count <= 32 }) else { return false }
+        return parts.contains { match($0, singleClosePattern) != nil }
+    }
+
+    private static let phoneLabelWords = #"(?:tel(?:ephone|efone|éfono|efon)?|tél\.?|phone|ph\.?|office(?:\s+phone)?|direct|office|work\s+cell|cell(?:ular)?|cel\.?|mob(?:ile|il)?|handy|port\.?|whats\s*app|wpp|wa|电话|手机|微信|联系电话|연락처)"#
+    private static let phoneNumberCore = #"(\+?[0-9(][0-9+().\s-]{6,27}(?:(?:x|ext\.?)\s*[0-9]{1,6})?)"#
+    private static let labelledPhonePattern = #"^(?:"# + phoneLabelWords + #"(?:\s*(?:[/&,]|and)\s*"# + phoneLabelWords + #")*\s*[:：.\s-]+\s*|[tmpc]\s*[:：.]\s*)"# + phoneNumberCore + #"\s*$"#
+    private static let trailingLabelPhonePattern = #"^"# + phoneNumberCore + #"\s*(?:/|\(|-|·|\s)+\s*(?:whats\s*app|wpp|wa|mobile|cell)\)?\s*$"#
+    private static let whatsappLinkPattern = #"(?:wa\.me/|api\.whatsapp\.com/send\?(?:[^&\s]*&)*phone=)(\+?[0-9]{7,15})"#
+
+    static func extractPhone(from input: String) -> String? {
+        let line = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !line.isEmpty, line.count <= 180 else { return nil }
+        if let number = capture(line, labelledPhonePattern) ?? capture(line, trailingLabelPhonePattern) {
+            let trimmed = number.trimmingCharacters(in: .whitespacesAndNewlines)
+            if (7...19).contains(trimmed.filter(\.isNumber).count) { return trimmed }
+        }
+        if let wa = capture(line, whatsappLinkPattern) {
+            let digits = wa.filter(\.isNumber)
+            if (7...15).contains(digits.count) { return wa.hasPrefix("+") ? wa : "+" + digits }
+        }
+        return nil
     }
 
     private static func match(_ line: String, _ pattern: String) -> String? {

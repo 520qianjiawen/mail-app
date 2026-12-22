@@ -11,15 +11,16 @@ func runAtlasTests(_ check: (Bool, String) -> Void) async {
     Visitor information
     Email: tracker@outside.example
     """
-    let proposal = AtlasIntake.parse(text, from: "no-reply@forms.example", replyTo: "lina@buyer.example")
+    let fixtureSources = ["rumtoo.com"]
+    let proposal = AtlasIntake.parse(text, from: "no-reply@forms.example", replyTo: "lina@buyer.example", knownSources: fixtureSources)
     let row = proposal.inquiry
     check(row.name == "Lina Park" && row.company == "Northfield Materials" && row.email == "lina@buyer.example", "real form customer, not notification sender")
     check(row.source == "rumtoo.com" && row.capacity == "500 kg/h" && row.material == "PET bottles", "explicit source and supplied specs recognized")
-    let mismatch = AtlasIntake.parse(text, from: "no-reply@forms.example", replyTo: "other@buyer.example")
+    let mismatch = AtlasIntake.parse(text, from: "no-reply@forms.example", replyTo: "other@buyer.example", knownSources: fixtureSources)
     check(mismatch.conflict && mismatch.inquiry.email.isEmpty, "reply address conflict has no preselected recipient")
-    let falseDomain = AtlasIntake.parse(text.replacingOccurrences(of: "www.rumtoo.com", with: "rumtoo.com.outside.example"))
+    let falseDomain = AtlasIntake.parse(text.replacingOccurrences(of: "www.rumtoo.com", with: "rumtoo.com.outside.example"), knownSources: fixtureSources)
     check(falseDomain.inquiry.source == AtlasIntake.unknown, "domain suffix confusion rejected")
-    let quote = AtlasIntake.parse("A question about machinery.\n> This form submitted at: https://www.rumtoo.com/\n> Email: old@buyer.example", from: "new@buyer.example")
+    let quote = AtlasIntake.parse("A question about machinery.\n> This form submitted at: https://www.rumtoo.com/\n> Email: old@buyer.example", from: "new@buyer.example", knownSources: fixtureSources)
     check(quote.inquiry.source == AtlasIntake.direct && quote.inquiry.email == "new@buyer.example", "quoted form is not attributed to new email")
     check(AtlasIntake.safeAddress("no-reply@forms.example") == nil && AtlasIntake.safeAddress("a@b.example\nbcc: c@d.example") == nil, "robot and invalid multi-line address rejected")
     let (subject, body) = AtlasIntake.reply(for: row)

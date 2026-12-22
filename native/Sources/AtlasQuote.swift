@@ -14,7 +14,7 @@ struct AtlasQuote: Identifiable, Codable, Sendable {
     var version = 1
     var buyer = "", seller = "", currency = "USD", tradeTerm = "FOB", port = ""
     var delivery = "", payment = "", warranty = "", notes = ""
-    var expires = Calendar.current.date(byAdding: .day, value: 30, to: Date()) ?? Date()
+    var expires = AtlasBeijing.calendar.date(byAdding: .day, value: 30, to: Date()) ?? Date()
     var lines = [Line()]
     var sentAt: Date?
     var response: Response?
@@ -44,7 +44,7 @@ struct AtlasQuote: Identifiable, Codable, Sendable {
             lines.allSatisfy { !$0.equipment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } && total > 0
     }
     var dueSoon: Bool {
-        let calendar = Calendar.current
+        let calendar = AtlasBeijing.calendar
         let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: Date()), to: calendar.startOfDay(for: expires)).day ?? -1
         return sentAt != nil && response == nil && (0...7).contains(days)
     }

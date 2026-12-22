@@ -29,62 +29,99 @@ struct AtlasQuotesView: View {
         item.lines = [.init(equipment: inquiry.equipment)]
         return item
     }
+    @State private var filter: QuoteFilter = .all
+    @State private var deadlineFirst = false
+    @Environment(\.colorScheme) private var scheme
+
+    private enum QuoteFilter: String, CaseIterable, Identifiable {
+        case all = "全部", draft = "草稿", pending = "待客户回复", answered = "已回复", expiring = "即将到期"
+        var id: String { rawValue }
+        func includes(_ quote: AtlasQuote) -> Bool {
+            switch self {
+            case .all: return true
+            case .draft: return quote.sentAt == nil
+            case .pending: return quote.sentAt != nil && quote.response == nil
+            case .answered: return quote.response != nil
+            case .expiring: return quote.dueSoon
+            }
+        }
+    }
+    private func currentRows(_ source: [AtlasQuote]) -> [AtlasQuote] {
+        let filtered = source.filter { restrictTo != nil || filter.includes($0) }
+        return deadlineFirst ? filtered.sorted {
+            if $0.expires != $1.expires { return $0.expires < $1.expires }
+            return ($0.number, $0.version) > ($1.number, $1.version)
+        } : filtered
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if restrictTo != nil { Text("报价历史").font(.headline) }
-            Menu("新建报价") {
-                ForEach(inquiries.filter { !$0.archived }) { item in
-                    Button(item.title) { edited = draft(item) }
-                }
-            }.disabled(inquiries.isEmpty || crm.busy)
-            if visible.isEmpty {
-                Text("暂无报价。报价草稿不会计为已发送。").foregroundStyle(.secondary).padding(.vertical, 8)
+        let candidates = visible
+        let rows = currentRows(candidates)
+        VStack(alignment: .leading, spacing: 12) {
+            if restrictTo == nil {
+                ScrollView(.horizontal) {
+                    HStack(spacing: 6) {
+                        ForEach(QuoteFilter.allCases) { item in
+                            Button { filter = item } label: {
+                                HStack(spacing: 5) {
+                                    Text(item.rawValue).fontWeight(filter == item ? .semibold : .regular)
+                                    Text(candidates.filter { item.includes($0) }.count.formatted())
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                .font(.caption).lineLimit(1).fixedSize()
+                                .padding(.horizontal, 9).padding(.vertical, 7)
+                                .foregroundStyle(filter == item ? AtlasVisual.stageInk(.fresh, dark: scheme == .dark) : .primary)
+                                .background(AtlasVisual.cobalt.opacity(filter == item ? 0.15 : 0.04), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(filter == item ? .isSelected : [])
+                        }
+                    }.padding(.vertical, 2)
+                }.scrollIndicators(.hidden)
             }
-            ForEach(visible) { quote in
-                HStack {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 9) {
+                    Image(systemName: "doc.text").foregroundStyle(AtlasVisual.stageInk(.fresh, dark: scheme == .dark))
+                        .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("\(quote.number) · V\(quote.version)").font(.headline)
-                        Text(quote.buyer).lineLimit(1).foregroundStyle(.secondary)
-                        if restrictTo == nil, let row = crm.data.inquiry(quote.inquiry) { AtlasCustomerLine(item: row) }
-                        Text(quote.formatted(quote.total)).monospacedDigit()
-                        if Calendar.current.startOfDay(for: quote.expires) < Calendar.current.startOfDay(for: Date()) {
-                            Text("已过有效期").font(.caption).foregroundStyle(.orange)
-                        } else if quote.dueSoon {
-                            Text("七天内到期").font(.caption).foregroundStyle(.orange)
-                        }
+                        Text(restrictTo != nil ? "报价历史" : "报价单")
+                            .font(.headline).accessibilityAddTraits(.isHeader)
+                        Text("\(rows.count.formatted()) 个版本").font(.caption2).foregroundStyle(.secondary)
                     }
-                    Spacer(minLength: 6)
-                    Text(quote.status).font(.caption).padding(6).background(.blue.opacity(0.12), in: Capsule())
+                    Spacer(minLength: 3)
+                    if restrictTo == nil {
+                        Menu {
+                            Button("按编号与版本") { deadlineFirst = false }
+                            Button("按有效期从近到远") { deadlineFirst = true }
+                        } label: {
+                            Image(systemName: "arrow.up.arrow.down").accessibilityLabel("报价排序")
+                        }.fixedSize().help(deadlineFirst ? "按有效期排序" : "按编号和版本排序")
+                    }
                     Menu {
-                        Button(quote.sentAt == nil ? "编辑草稿" : "查看快照") { edited = quote }
-                        if quote.sentAt == nil {
-                            Button("确认已在外部发送") { external = quote }.disabled(!quote.ready)
-                        } else {
-                            Button("创建新版本") {
-                                var next = quote
-                                next.id = UUID(); next.sentAt = nil; next.response = nil; next.receipt = nil
-                                next.version = (crm.data.quotes.filter { $0.number == quote.number }.map(\.version).max() ?? quote.version) + 1
-                                edited = next
-                            }
-                            ForEach(AtlasQuote.Response.allCases, id: \.rawValue) { response in
-                                Button(response.rawValue) { crm.change { try $0.setQuoteResponse(quote.id, response: response) } }
-                            }
+                        ForEach(inquiries.filter { !$0.archived }) { item in
+                            Button(item.title) { edited = draft(item) }
                         }
-                        Button("预览 PDF") {
-                            do { previewed = .init(data: try AtlasPDF.make(quote)) }
-                            catch { crm.error = "无法生成报价预览。请检查报价资料。" }
-                        }.disabled(!quote.ready)
-                        Button("导出 PDF") { export(quote) }.disabled(!quote.ready)
-                        if quote.sentAt == nil {
-                            Button("加入原生邮件草稿") { outgoing = quote }.disabled(!quote.ready || mail.accounts.isEmpty)
-                        }
-                    } label: { Image(systemName: "ellipsis.circle").accessibilityLabel("报价操作") }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
+                    } label: {
+                        Label("新建报价", systemImage: "plus").lineLimit(1)
+                    }.fixedSize().disabled(!inquiries.contains { !$0.archived } || crm.busy)
+                }.padding(12)
+                Divider()
+                if rows.isEmpty {
+                    VStack(spacing: 6) {
+                        Image(systemName: "doc.text.magnifyingglass").font(.title2).foregroundStyle(.secondary)
+                        Text(candidates.isEmpty ? "暂无报价" : "此筛选没有报价").font(.headline)
+                        Text(candidates.isEmpty ? "从询盘新建报价，草稿不会计为已发送。" : "选择其他状态即可查看报价。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }.frame(maxWidth: .infinity).padding(26)
                 }
-                .padding(11)
-                .background(Color.primary.opacity(0.043), in: RoundedRectangle(cornerRadius: 10))
+                ForEach(rows) { quote in
+                    quoteRow(quote)
+                    if quote.id != rows.last?.id { Divider().padding(.leading, 12) }
+                }
             }
+            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Palette.hairline, lineWidth: 0.75))
         }
         .sheet(item: $edited) { AtlasQuoteEditor(crm: crm, quote: $0) }
         .sheet(item: $previewed) { AtlasQuotePDFSheet(preview: $0) }
@@ -97,6 +134,61 @@ struct AtlasQuotesView: View {
             Text("只有确认 \(quote.number) V\(quote.version) 已经实际发给客户时才登记。登记后此版本将锁定。")
         }
     }
+    private func quoteRow(_ quote: AtlasQuote) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 5) {
+                Button { edited = quote } label: {
+                    Text("\(quote.number) · V\(quote.version)").font(.subheadline.weight(.semibold)).lineLimit(1)
+                }.buttonStyle(.plain).help(quote.sentAt == nil ? "编辑草稿" : "查看快照")
+                Text(quote.buyer.isEmpty ? "未填写客户" : quote.buyer)
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                if restrictTo == nil, let row = crm.data.inquiry(quote.inquiry) { AtlasCustomerLine(item: row) }
+            }
+            Spacer(minLength: 0)
+            VStack(alignment: .trailing, spacing: 5) {
+                Text(quote.formatted(quote.total)).font(.subheadline.monospacedDigit().weight(.semibold))
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                HStack(spacing: 4) {
+                    Text(quote.status).font(.caption2.weight(.medium))
+                        .padding(.horizontal, 6).padding(.vertical, 3)
+                        .background(AtlasVisual.violet.opacity(0.12), in: Capsule())
+                    if AtlasBeijing.calendar.startOfDay(for: quote.expires) < AtlasBeijing.calendar.startOfDay(for: Date()) {
+                        Text("已过期").font(.caption2).foregroundStyle(AtlasVisual.stageInk(.pricing, dark: scheme == .dark))
+                    } else if quote.dueSoon {
+                        Text("七天内到期").font(.caption2).foregroundStyle(AtlasVisual.stageInk(.pricing, dark: scheme == .dark))
+                    }
+                }.lineLimit(1)
+            }
+            Menu {
+                Button(quote.sentAt == nil ? "编辑草稿" : "查看快照") { edited = quote }
+                if quote.sentAt == nil {
+                    Button("确认已在外部发送") { external = quote }.disabled(!quote.ready)
+                } else {
+                    Button("创建新版本") {
+                        var next = quote
+                        next.id = UUID(); next.sentAt = nil; next.response = nil; next.receipt = nil
+                        next.version = (crm.data.quotes.filter { $0.number == quote.number }.map(\.version).max() ?? quote.version) + 1
+                        edited = next
+                    }
+                    ForEach(AtlasQuote.Response.allCases, id: \.rawValue) { response in
+                        Button(response.rawValue) { crm.change { try $0.setQuoteResponse(quote.id, response: response) } }
+                    }
+                }
+                Button("预览 PDF") {
+                    do { previewed = .init(data: try AtlasPDF.make(quote)) }
+                    catch { crm.error = "无法生成报价预览。请检查报价资料。" }
+                }.disabled(!quote.ready)
+                Button("导出 PDF") { export(quote) }.disabled(!quote.ready)
+                if quote.sentAt == nil {
+                    Button("加入原生邮件草稿") { outgoing = quote }.disabled(!quote.ready || mail.accounts.isEmpty)
+                }
+            } label: { Image(systemName: "ellipsis.circle").accessibilityLabel("报价操作") }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+        }
+        .padding(.horizontal, 12).padding(.vertical, 10)
+    }
+
     @MainActor private func export(_ quote: AtlasQuote) {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.pdf]

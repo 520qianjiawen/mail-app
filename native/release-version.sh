@@ -1,4 +1,8 @@
 # Shared by the macOS build and DMG packager; package.json is the version source.
+mail_bundle_id() {
+  printf '%s\n' "${ATLAS_BUNDLE_ID:-com.atlasmail.app}"
+}
+
 mail_release_version() {
   "$python" - "$1/package.json" <<'PYVERSION'
 import json, re, sys
@@ -12,18 +16,19 @@ PYVERSION
 }
 
 mail_verify_bundle_version() {
-  "$python" - "$1" "$2" <<'PYBUNDLE'
+  local expected_id="${3:-$(mail_bundle_id)}"
+  "$python" - "$1" "$2" "$expected_id" <<'PYBUNDLE'
 import pathlib, plistlib, sys
 
-bundle, expected = pathlib.Path(sys.argv[1]), sys.argv[2]
+bundle, expected, expected_id = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 try:
     with (bundle / "Contents" / "Info.plist").open("rb") as plist:
         metadata = plistlib.load(plist)
 except (OSError, ValueError, plistlib.InvalidFileException):
     sys.exit(f"No valid app at {bundle}; run bash native/build.sh first")
-if metadata.get("CFBundleIdentifier") != "local.mail-lite.native" or any(
+if metadata.get("CFBundleIdentifier") != expected_id or any(
     metadata.get(key) != expected for key in ("CFBundleShortVersionString", "CFBundleVersion")
 ):
-    sys.exit(f"Unexpected Mail Lite bundle ID or version in {bundle}; expected version {expected}. Rebuild before packaging.")
+    sys.exit(f"Unexpected Atlas Mail bundle ID or version in {bundle}; expected {expected_id} / {expected}. Rebuild before packaging.")
 PYBUNDLE
 }

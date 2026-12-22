@@ -22,6 +22,7 @@ import UserNotifications
         state = AppState(fixture: true)
         state.outboxSendHook = { _ in }
         #else
+        AtlasStorage.migrateLegacyDefaultsIfNeeded()
         state = AppState(fixture: false)
         #endif
         state.applySavedAppearance()

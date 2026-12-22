@@ -16,20 +16,25 @@ trap cleanup_test_dir EXIT
 python="${MAIL_LITE_PYTHON:-python3}"
 source "$native_root/release-version.sh"
 release_version="$(mail_release_version "$(dirname "$native_root")")"
+release_bundle_id="$(mail_bundle_id)"
 test_app="$native_test_dir/Mail Lite.app"
-"$python" - "$test_app" "$release_version" <<'PYRELEASE'
+"$python" - "$test_app" "$release_version" "$release_bundle_id" <<'PYRELEASE'
 import pathlib, plistlib, sys
 
 contents = pathlib.Path(sys.argv[1]) / "Contents"
 contents.mkdir(parents=True)
 with (contents / "Info.plist").open("wb") as plist:
     plistlib.dump({
-        "CFBundleIdentifier": "local.mail-lite.native",
+        "CFBundleIdentifier": sys.argv[3],
         "CFBundleShortVersionString": sys.argv[2],
         "CFBundleVersion": sys.argv[2],
     }, plist)
 PYRELEASE
-mail_verify_bundle_version "$test_app" "$release_version"
+mail_verify_bundle_version "$test_app" "$release_version" "$release_bundle_id"
+if mail_verify_bundle_version "$test_app" "$release_version" "local.mail-lite.native" 2>/dev/null; then
+  echo "FAIL: release helper accepted a legacy bundle ID" >&2
+  exit 1
+fi
 if mail_verify_bundle_version "$test_app" "999.0.0" 2>/dev/null; then
   echo "FAIL: release helper accepted a stale bundle" >&2
   exit 1
@@ -41,7 +46,9 @@ fi
 echo "PASS: release version accepts the current bundle and rejects stale/missing bundles."
 
 # 1. API harness tests
-xcrun swiftc -swift-version 5 -O -parse-as-library -target arm64-apple-macosx14.0 \
+host_arch="$(uname -m)"
+case "$host_arch" in arm64|x86_64) ;; *) echo "Unsupported host architecture: $host_arch" >&2; exit 1 ;; esac
+xcrun swiftc -swift-version 5 -O -parse-as-library -target "$host_arch-apple-macosx14.0" \
   -framework WebKit -framework CryptoKit -framework ImageIO -framework Security \
   "$native_root/Sources/MailProviderPresets.swift" \
   "$native_root/Sources/Models.swift" \
@@ -80,7 +87,7 @@ for src in "$native_root"/Sources/*.swift; do
   [[ "$(basename "$src")" == "main.swift" ]] && continue
   prod_sources+=("$src")
 done
-xcrun swiftc -swift-version 5 -O -D MAIL_LITE_TESTS -target arm64-apple-macosx14.0 \
+xcrun swiftc -swift-version 5 -O -D MAIL_LITE_TESTS -target "$host_arch-apple-macosx14.0" \
   -framework AppKit -framework WebKit -framework CryptoKit -framework Security \
   -framework ImageIO -framework PDFKit -framework Quartz -framework SwiftUI \
   -framework UserNotifications -lsqlite3 \

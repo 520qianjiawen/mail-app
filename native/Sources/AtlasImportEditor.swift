@@ -6,7 +6,7 @@ struct AtlasImportEditor: View {
     @ObservedObject var crm: AtlasWorkspace
     @ObservedObject var mail: AppState
     var allowAccount: (String) -> Bool = { _ in true }
-    var sourceNames: [String] = AtlasIntake.sources
+    var sourceNames: [String] = []
     var classify: (AtlasIntake) -> String = { $0.inquiry.source }
     var seedDetails: [MailDetail] = []
 
@@ -198,8 +198,9 @@ struct AtlasImportEditor: View {
         let batch = permittedBatch(urls), run = revision
         working = true
         Task {
+            let known = sourceNames
             for (index, url) in batch.enumerated() {
-                let result = await Task.detached { Result { try AtlasImport.file(url) } }.value
+                let result = await Task.detached { Result { try AtlasImport.file(url, knownSources: known) } }.value
                 guard run == revision else { return }
                 switch result {
                 case .success(let item): append(item)
@@ -214,10 +215,10 @@ struct AtlasImportEditor: View {
     private func previewPaste() {
         guard !working else { return }
         warnings = []
-        let input = pasted, run = revision
+        let input = pasted, known = sourceNames, run = revision
         working = true
         Task {
-            let result = await Task.detached { Result { try AtlasImport.paste(input) } }.value
+            let result = await Task.detached { Result { try AtlasImport.paste(input, knownSources: known) } }.value
             guard run == revision else { return }
             working = false
             switch result {
@@ -231,9 +232,9 @@ struct AtlasImportEditor: View {
         guard !seeded, !seedDetails.isEmpty, !working else { return }
         seeded = true
         working = true
-        let run = revision
+        let run = revision, known = sourceNames
         for detail in permittedBatch(seedDetails.filter({ allowAccount($0.message.accountID) })) {
-            let proposal = await Task.detached { AtlasIntake.read(detail) }.value
+            let proposal = await Task.detached { AtlasIntake.read(detail, knownSources: known) }.value
             guard run == revision, !Task.isCancelled else { return }
             if allowAccount(detail.message.accountID) { append(selectedEntry(detail, proposal: proposal)) }
         }
@@ -249,7 +250,7 @@ struct AtlasImportEditor: View {
     private func previewSelected() {
         guard !working else { return }
         warnings = []
-        let batch = permittedBatch(selected), run = revision
+        let batch = permittedBatch(selected), known = sourceNames, run = revision
         working = true
         Task {
             for (index, message) in batch.enumerated() {
@@ -268,7 +269,7 @@ struct AtlasImportEditor: View {
                     warnings.append("邮件 \(index + 1) 正文尚未缓存；可打开原信后重试，或粘贴正文。")
                     continue
                 }
-                let proposal = await Task.detached { AtlasIntake.read(detail) }.value
+                let proposal = await Task.detached { AtlasIntake.read(detail, knownSources: known) }.value
                 guard run == revision else { return }
                 if allowAccount(message.accountID) { append(selectedEntry(detail, proposal: proposal)) }
             }

@@ -16,6 +16,7 @@ struct AtlasSettings: View {
     @State private var pendingRestore: URL?
     @State private var confirmRestore = false
     @State private var transferring = false
+    @State private var showAdvancedSources = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -25,9 +26,10 @@ struct AtlasSettings: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     scopePanel
-                    sourcePanel
+                    keywordsPanel
                     AtlasAISettingsPanel()
                     backupPanel
+                    sourcePanel
                 }
             }
             HStack {
@@ -61,25 +63,53 @@ struct AtlasSettings: View {
                         .disabled(!draft.includes(account.id))
                 }
             }
+            let autoDomains = Set(accounts.filter { draft.includes($0.id) }.compactMap { AtlasConfiguration.businessDomain(fromEmail: $0.name) }).sorted()
+            Text(autoDomains.isEmpty
+                 ? "网站来源默认取企业邮箱 @ 后的域名（自动跳过 Gmail / QQ 等公共邮箱）。"
+                 : "已自动识别网站域名：\(autoDomains.joined(separator: "、"))（表单邮件按此归类）。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
         .padding(12).frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 9).fill(Color.secondary.opacity(0.07)))
     }
 
     private var sourcePanel: some View {
+        DisclosureGroup(isExpanded: $showAdvancedSources) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("仅在「一个邮箱收多个不同域名表单」「使用公共邮箱」或需要配置「域名别名」时填写。留空不影响正常使用。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("添加网站") { draft.sources.append(.init(domain: "")) }
+                        .disabled(draft.sources.count >= 100)
+                }
+                ForEach($draft.sources) { source in
+                    siteRow(source)
+                    Divider()
+                }
+            }
+            .padding(.top, 8)
+        } label: {
+            Text("高级：多站合收 / 域名别名（可选）")
+                .font(.subheadline.weight(.medium))
+        }
+        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 9).fill(Color.secondary.opacity(0.07)))
+    }
+
+    private var keywordsPanel: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("网站来源").font(.headline)
-                Spacer()
-                Button("添加网站") { draft.sources.append(.init(domain: "")) }
-                    .disabled(draft.sources.count >= 100)
-            }
-            Text("优先使用邮件明确标注的表单链接。没有链接时才参考已匹配邮箱；一个邮箱绑定多个网站时标为待确认。停用或删除设置不会删除历史来源。")
+            Text("行业 / 产品关键词（可选）").font(.headline)
+            Text("留空时仅按通用询盘意图识别（如 RFQ、Inquiry、Quote、Pricing、询盘、报价、网站表单）。填写后，包含这些词并带有咨询意图的邮件也会进入候选。")
                 .foregroundStyle(.secondary)
-            ForEach($draft.sources) { source in
-                siteRow(source)
-                Divider()
-            }
+            TextField("用逗号分隔，例如：shredder, EVA foam, CNC, 模具", text: Binding(get: {
+                (draft.productKeywords ?? []).joined(separator: ", ")
+            }, set: { string in
+                let parts = string.components(separatedBy: CharacterSet(charactersIn: ",，"))
+                draft.productKeywords = parts.isEmpty ? nil : parts
+            }))
         }
         .padding(12).frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 9).fill(Color.secondary.opacity(0.07)))
@@ -148,6 +178,10 @@ struct AtlasSettings: View {
             for i in candidate.sources.indices {
                 candidate.sources[i].aliases = candidate.sources[i].aliases
                     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            }
+            if let keywords = candidate.productKeywords {
+                let trimmed = keywords.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                candidate.productKeywords = trimmed.isEmpty ? nil : trimmed
             }
             let now = Date()
             for id in Array(candidate.mailboxes.keys) {

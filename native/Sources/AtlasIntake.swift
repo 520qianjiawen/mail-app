@@ -4,7 +4,7 @@ import FoundationXML
 #endif
 
 struct AtlasIntake: Identifiable, Sendable {
-    static let sources = ["energycle.com", "rumtoo.com", "recyclemachine.net"]
+    static let sources: [String] = []
     static let direct = "直接邮件", unknown = "来源待确认"
     var id = UUID()
     var inquiry = AtlasInquiry()
@@ -13,8 +13,10 @@ struct AtlasIntake: Identifiable, Sendable {
     var date = Date()
     var candidates: [String] = []
     var conflict = false
+    private(set) var isWebsiteForm = false
     var signature: AtlasSignature?
     var visitorIP: String?
+    var rfcMessageID: String?
 
     static func safeAddress(_ input: String) -> String? {
         let a = input.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -25,9 +27,9 @@ struct AtlasIntake: Identifiable, Sendable {
         return a
     }
 
-    static func read(_ detail: MailDetail) -> Self {
+    static func unquotedBody(_ input: String) -> String {
         // Drop quote blocks before rendering text; malformed HTML never runs.
-        let html = String(detail.html.prefix(160_000))
+        let html = String(input.prefix(160_000))
         let clean: String
         if let root = MailHTML.parsed(html)?.rootElement() {
             func removeQuotes(_ element: XMLNode) {
@@ -43,7 +45,15 @@ struct AtlasIntake: Identifiable, Sendable {
             removeQuotes(root)
             clean = MailHTML.plainText(root.xmlString)
         } else { clean = MailHTML.plainText(html) }
-        var result = parse(clean, subject: detail.message.subject, from: detail.from, replyTo: detail.replyTo)
+        return clean
+    }
+
+    static func read(_ detail: MailDetail, knownSources: [String] = Self.sources) -> Self {
+        read(detail, unquoted: unquotedBody(detail.html), knownSources: knownSources)
+    }
+
+    static func read(_ detail: MailDetail, unquoted clean: String, knownSources: [String] = Self.sources) -> Self {
+        var result = parse(clean, subject: detail.message.subject, from: detail.from, replyTo: detail.replyTo, knownSources: knownSources)
         let message = detail.message
         if result.inquiry.name.isEmpty, !result.conflict, !result.inquiry.email.isEmpty,
            !senderLooksAutomated(detail.from), !senderLooksAutomated(message.sender),
@@ -57,6 +67,7 @@ struct AtlasIntake: Identifiable, Sendable {
         // For IMAP UIDs are scoped to a folder and UIDVALIDITY. RFC-ID is only
         // used with matching sender and subject to avoid conflating variants.
         let rfc = detail.rfcMessageID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        result.rfcMessageID = AtlasSentReply.ids(rfc).count == 1 ? AtlasSentReply.ids(rfc).first : nil
         if message.imapUIDValidity == nil, !rfc.isEmpty {
             result.stableID = "rfc:\(message.remoteID):\(rfc):\(detail.from):\(message.subject)"
         } else {
@@ -80,7 +91,7 @@ struct AtlasIntake: Identifiable, Sendable {
         return result
     }
 
-    static func parse(_ text: String, subject: String = "", from: String = "", replyTo: String = "") -> Self {
+    static func parse(_ text: String, subject: String = "", from: String = "", replyTo: String = "", knownSources: [String] = Self.sources) -> Self {
         var proposal = Self()
         var fields: [String: [String]] = [:]
         let labels: [(String, String)] = [
@@ -88,8 +99,9 @@ struct AtlasIntake: Identifiable, Sendable {
             ("company", #"company(?: name|/organization)?|nome da empresa|nom de la société|nombre de la empresa|회사(?:명|/기관)?|اسم الشركة|公司(?:名称|名)?|firma"#),
             ("country", #"country(?:/region| or region| of installation)?|destination country|pa[ií]s(?: de destino)?|pays(?: de destination)?|land|paese|kraj|země|țară|국가|국가/지역|الدولة|البلد|国家(?:或地区|/地区)?|所在国家|目的国"#),
             ("email", #"(?:your |business |work |contact )?e[ -]?mail(?: address)?|adresse e[ -]?mail|courriel|votre e[ -]?mail|e-mail-adresse|indirizzo e[ -]?mail|endereço de e[ -]?mail|correo(?: electrónico)?|이메일|비즈니스 이메일|البريد الإلكتروني|邮箱"#),
+            ("phone", #"(?:your\s+)?(?:phone|telephone|office\s+phone|mobile|cell(?:ular)?|whats\s*app|wpp|tel(?:efone|éfono|efon)?|téléphone|telefon|telefone|número\s+de\s+teléfono|телефон|номер\s+телефона|رقم\s+الهاتف|전화(?:번호)?|电话(?:号码)?|手机(?:号码)?|联系电话)(?:\s*(?:number|/|&)\s*(?:phone|mobile|whats\s*app|tel))?"#),
             ("subject", #"your subject|inquiry subject|subject|objet|oggetto|assunto|asunto|sujet|betreff|temat|onderwerp|الموضوع|موضوع|제목|件名|询盘主题|主题"#),
-            ("body", #"your message|message|tu mensaje|sua mensagem|رسالتك|문의 내용|nachricht|留言|您的留言"#),
+            ("body", #"your message|message|your enquiry|your inquiry|tell us about your use case|please describe your requirements|votre message|dites-nous à propos de votre cas d’utilisation|dites-nous à propos de votre cas d'utilisation|il tuo messaggio|tu mensaje|sua mensagem|رسالتك|문의 내용|nachricht|留言|您的留言|需求描述"#),
             ("source", #"this form (?:was )?submitted at|submitted at|submission (?:url|page)|este formulario se envió en|formulário enviado em|ce formulaire a été envoyé à l'adresse suivante|dieses formular wurde gesendet|questo modulo è stato inviato|هذا النموذج تم تقديمه في|提交页面"#)
         ]
         let rules = labels.compactMap { key, labels in
@@ -115,11 +127,19 @@ struct AtlasIntake: Identifiable, Sendable {
                 if let match = rule.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
                    let range = Range(match.range(at: 1), in: line) {
                     let val = String(line[range]).trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !val.isEmpty { fields[key, default: []].append(val) }
+                    if !val.isEmpty {
+                        // Never capture phone/WhatsApp from the relay footer after the submission URL.
+                        if key == "phone", fields["source"] != nil { continue }
+                        fields[key, default: []].append(val)
+                    }
                     inlineField = true
                 }
             }
-            if !inlineField, let pendingField { fields[pendingField, default: []].append(line) }
+            if !inlineField, let pendingField {
+                if pendingField != "phone" || fields["source"] == nil {
+                    fields[pendingField, default: []].append(line)
+                }
+            }
             pendingField = nil
         }
         let form = fields["source"] != nil || (fields["email"] != nil &&
@@ -145,8 +165,44 @@ struct AtlasIntake: Identifiable, Sendable {
             proposal.inquiry.country = first
         }
         proposal.inquiry.company = form ? String((fields["company"]?.first ?? "").prefix(220)) : ""
-        let formSubject = fields["subject"]?.first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        proposal.inquiry.title = String((form ? (formSubject ?? subject) : subject).prefix(300))
+        if form, !proposal.conflict, let rawPhone = fields["phone"]?.first {
+            let trimmed = rawPhone.trimmingCharacters(in: .whitespacesAndNewlines)
+            if (7...19).contains(trimmed.filter(\.isNumber).count),
+               trimmed.range(of: #"^\+?[0-9(][0-9+().\s-]{6,27}(?:(?:x|ext\.?)\s*[0-9]{1,6})?$"#, options: [.regularExpression, .caseInsensitive]) != nil {
+                proposal.inquiry.phone = trimmed
+            }
+        }
+        proposal.isWebsiteForm = form
+        let formSubject = fields["subject"]?.first { !isGenericFormTitle($0) }
+        var description: String?
+        if form, formSubject == nil, isGenericFormTitle(subject) {
+            // Only summarize inside the customer's form message; never use relay metadata.
+            var inMessage = false
+            var excerpts: [String] = []
+            for line in fresh {
+                let range = NSRange(line.startIndex..., in: line)
+                if let (_, rule) = rules.first(where: { $0.0 == "body" }),
+                   let match = rule.firstMatch(in: line, range: range),
+                   let value = Range(match.range(at: 1), in: line) {
+                    if inMessage { break }
+                    inMessage = true
+                    excerpts.append(String(line[value]))
+                    continue
+                }
+                if standalone.contains(where: { $0.0 == "body" && $0.1.firstMatch(in: line, range: range) != nil }) {
+                    if inMessage { break }
+                    inMessage = true
+                    continue
+                }
+                guard inMessage else { continue }
+                if rules.contains(where: { $0.1.firstMatch(in: line, range: range) != nil }) ||
+                    standalone.contains(where: { $0.1.firstMatch(in: line, range: range) != nil }) { break }
+                excerpts.append(line)
+                if excerpts.count >= 6 { break }
+            }
+            description = formRequestExcerpt(excerpts)
+        }
+        proposal.inquiry.title = String((form ? (formSubject ?? description ?? subject) : subject).prefix(300))
         proposal.originalSubject = subject
         proposal.inquiry.source = form ? unknown : (from.isEmpty ? unknown : direct)
         if let sites = fields["source"], Set(sites).count == 1, let raw = sites.first,
@@ -154,12 +210,12 @@ struct AtlasIntake: Identifiable, Sendable {
            let url = URLComponents(string: String(raw[range])), let host = url.host?.lowercased(),
            url.user == nil, url.password == nil {
             proposal.submissionURL = String(raw[range].prefix(1500))
-            proposal.inquiry.source = sources.first { host == $0 || host.hasSuffix("." + $0) } ?? unknown
+            proposal.inquiry.source = knownSources.first { host == $0 || host.hasSuffix("." + $0) } ?? unknown
         }
         let body = fresh.joined(separator: "\n")
         // Only inspect the customer's own message field, never the relay footer.
         // Require an unambiguous form address and a recognized site boundary.
-        if form, sources.contains(proposal.inquiry.source), !proposal.conflict, !proposal.inquiry.email.isEmpty,
+        if form, knownSources.contains(proposal.inquiry.source), !proposal.conflict, !proposal.inquiry.email.isEmpty,
            proposal.inquiry.company.isEmpty,
            let start = fresh.firstIndex(where: { line in
                line.range(of: #"^(?:your message|message|tu mensaje|sua mensagem|رسالتك|문의 내용|nachricht|留言|您的留言)(?:\s*[:：]\s*|\t+|$)"#,
@@ -175,8 +231,9 @@ struct AtlasIntake: Identifiable, Sendable {
             if let inline = fresh[start].firstIndex(where: { $0 == ":" || $0 == "：" || $0 == "\t" }) {
                 message.insert(String(fresh[start][fresh[start].index(after: inline)...]), at: 0)
             }
-            if let company = AtlasSignature.extract(message.joined(separator: "\n"))?.values[.company]?.text {
-                proposal.inquiry.company = company
+            if let sig = AtlasSignature.extract(message.joined(separator: "\n")) {
+                if let company = sig.values[.company]?.text { proposal.inquiry.company = company }
+                if (proposal.inquiry.phone ?? "").isEmpty, let phone = sig.values[.phone]?.text { proposal.inquiry.phone = phone }
             }
         }
 
@@ -189,6 +246,15 @@ struct AtlasIntake: Identifiable, Sendable {
             proposal.signature = signature
             signature.fillBlanks(in: &proposal.inquiry)
         }
+        // Never save the user's own configured/mailbox website domain as the customer's site.
+        if !proposal.inquiry.website.isEmpty,
+           let siteHost = URLComponents(string: proposal.inquiry.website)?.host?.lowercased(),
+           knownSources.contains(where: {
+               let own = $0.lowercased()
+               return siteHost == own || siteHost.hasSuffix("." + own)
+           }) {
+            proposal.inquiry.website = ""
+        }
         if let capacity = body.range(of: #"\b[0-9]+(?:\.[0-9]+)?\s*kg\s*/\s*h\b"#, options: [.regularExpression, .caseInsensitive]) {
             proposal.inquiry.capacity = String(body[capacity])
         }
@@ -197,15 +263,13 @@ struct AtlasIntake: Identifiable, Sendable {
         return proposal
     }
     private static let offlineCountryDB: MailIPDatabase? = {
-        let url = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Mail Lite/Native/ip-location/QQWry.Dat")
+        let url = AtlasStorage.defaultDirectory.appendingPathComponent("ip-location/QQWry.Dat")
         return (try? Data(contentsOf: url, options: .mappedIfSafe)).flatMap { try? MailIPDatabase(data: $0) }
     }()
     private static let offlineIPv6CountryDB: MailIPv6CountryDatabase? = {
         let candidates: [URL?] = [
             Bundle.main.url(forResource: "ipv6-country", withExtension: "bin"),
-            FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
-                .appendingPathComponent("Mail Lite/Native/ip-location/ipv6-country.bin")
+            AtlasStorage.defaultDirectory.appendingPathComponent("ip-location/ipv6-country.bin")
         ]
         for url in candidates.compactMap({ $0 }) {
             if let data = try? Data(contentsOf: url, options: .mappedIfSafe),
@@ -219,35 +283,50 @@ struct AtlasIntake: Identifiable, Sendable {
         let allLines = text.components(separatedBy: .newlines)
         let lines: [String] = allLines.count <= 800 ? allLines : Array(allLines.prefix(650)) + Array(allLines.suffix(150))
         var found = Set<String>()
-        let ipLabel = #"(?:visitor|user|remote|client|sender)?\s*ip(?:\s*address)?|访客\s*IP(?:地址)?|ip\s*地址|adresse\s+ip|direcci[oó]n\s+ip|endere[cç]o\s+ip|ip-adresse|indirizzo\s+ip|عنوان\s+ip|ip\s*주소|ip-адрес|ip\s+adresi"#
-        let inlinePattern = #"(?i)^\s*(?:"# + ipLabel + #")\s*[:：\t]\s*([^\s,;]+)"#
-        let standalonePattern = #"(?i)^\s*(?:"# + ipLabel + #")\s*[:：]?\s*$"#
-        guard let inlineRe = try? NSRegularExpression(pattern: inlinePattern),
-              let standaloneRe = try? NSRegularExpression(pattern: standalonePattern) else { return nil }
-        let trimSet = CharacterSet(charactersIn: "[]()<>.,;\"'")
+        let explicit = #"(?:visitor)\s*ip(?:\s*address)?|访客\s*IP(?:地址)?|訪客\s*IP(?:地址)?|adresse\s+ip\s+du\s+visiteur"#
+        let generic = #"(?:(?:user|remote|client|sender)\s*)?ip(?:\s*address)?|ip\s*地址|adresse\s+ip|direcci[oó]n\s+ip|endere[cç]o\s+ip|ip-adresse|indirizzo\s+ip|عنوان\s+ip|ip\s*주소|ip-адрес|ip\s+adresi"#
+        func labels(_ body: String) -> (NSRegularExpression, NSRegularExpression)? {
+            guard let inline = try? NSRegularExpression(pattern: #"(?i)^\s*(?:"# + body + #")\s*[:：\t]\s*([^\s,;]+)"#),
+                  let separate = try? NSRegularExpression(pattern: #"(?i)^\s*(?:"# + body + #")\s*[:：]?\s*$"#) else { return nil }
+            return (inline, separate)
+        }
+        guard let own = labels(explicit), let block = labels(generic) else { return nil }
+        let heading = #"(?i)^(?:visitor\s+(?:information|details)|informations?\s+(?:pour\s+les\s+visiteurs|sur\s+le\s+visiteur)|besucherinformationen|informaci[oó]n\s+del\s+visitante|informazioni\s+(?:sul\s+visitatore|sui\s+visitatori)|informa[cç][aã]o\s+do\s+visitante|访客信息|訪客資訊|방문자\s*정보)\s*[:：]?\s*$"#
+        let metadata = #"(?i)^(?:browser|device(?:\s*/\s*os)?|user\s+agent|操作系统|浏览器|瀏覽器|navigateur|dispositivo|navegador)\s*[:：]"#
+        let trimSet = CharacterSet(charactersIn: "[]()<>.,;\\\"'")
+        var visitorLines = 0
         var expectingIP = false
         for input in lines {
             let line = input.trimmingCharacters(in: .whitespaces)
-            if line.isEmpty { continue }
+            if line.isEmpty {
+                if input.isEmpty && visitorLines > 0 { visitorLines -= 1 }
+                continue
+            }
             if line.hasPrefix(">") || line.range(of: #"(?i)^(?:-{2,}\s*(?:original|forwarded)|on .+ wrote:|begin forwarded message)"#, options: .regularExpression) != nil { break }
+            if line.range(of: heading, options: .regularExpression) != nil {
+                visitorLines = 8
+                expectingIP = false
+                continue
+            }
+            let inBlock = visitorLines > 0
+            if inBlock { visitorLines -= 1 }
             let range = NSRange(line.startIndex..., in: line)
             if expectingIP {
                 expectingIP = false
                 let token = line.split(whereSeparator: { $0.isWhitespace }).first.map { String($0).trimmingCharacters(in: trimSet) } ?? ""
-                if let ip = MailSourceIP.publicAddress(token) {
-                    found.insert(ip)
-                    continue
-                }
+                if let ip = MailSourceIP.publicAddress(token) { found.insert(ip); continue }
             }
-            if let m = inlineRe.firstMatch(in: line, range: range),
-               let r = Range(m.range(at: 1), in: line) {
-                let token = String(line[r]).trimmingCharacters(in: trimSet)
-                if let ip = MailSourceIP.publicAddress(token) { found.insert(ip) }
+            let inline = own.0.firstMatch(in: line, range: range) ?? (inBlock ? block.0.firstMatch(in: line, range: range) : nil)
+            if let inline, let value = Range(inline.range(at: 1), in: line) {
+                if let ip = MailSourceIP.publicAddress(String(line[value]).trimmingCharacters(in: trimSet)) { found.insert(ip) }
                 continue
             }
-            if standaloneRe.firstMatch(in: line, range: range) != nil {
+            if own.1.firstMatch(in: line, range: range) != nil ||
+                (inBlock && block.1.firstMatch(in: line, range: range) != nil) {
                 expectingIP = true
+                continue
             }
+            if inBlock, line.range(of: metadata, options: .regularExpression) == nil { visitorLines = 0 }
         }
         return found.count == 1 ? found.first : nil
     }
@@ -337,10 +416,36 @@ struct AtlasIntake: Identifiable, Sendable {
         return value
     }
 
+    private static func formRequestExcerpt(_ lines: [String]) -> String? {
+        for raw in lines {
+            let line = raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            if line.range(of: #"(?i)^(?:--|(?:best |kind )?regards\b|sincerely\b|merci\b|cordialement\b|mit freundlichen|visitor\b|browser\b|device\b|ip address\b|https?://)"#, options: .regularExpression) != nil { break }
+            let request = line.replacingOccurrences(of: #"(?i)^(?:hi|hello|bonjour|hola|ciao|dear sir(?: or madam)?|您好|你好|مرحبا)[,，:!！\s]+(?=\S)"#, with: "", options: .regularExpression)
+            guard !isGenericFormTitle(request), !request.contains("@"), !request.contains("://"),
+                  request.unicodeScalars.filter({ CharacterSet.letters.contains($0) }).count >= 12,
+                  request.range(of: #"(?i)^(?:please (?:quote|advise|contact me)|can you quote|i (?:am interested|need a quote)|good (?:day|morning|afternoon)|dear [\p{L}\p{M} ]+)[.!? ]*$"#, options: .regularExpression) == nil else { continue }
+            let limit = 120
+            guard request.count > limit else { return request }
+            let prefix = request.prefix(limit)
+            if let boundary = prefix.lastIndex(of: " "), prefix.distance(from: prefix.startIndex, to: boundary) > 88 {
+                return String(prefix[..<boundary]) + "…"
+            }
+            return String(prefix) + "…"
+        }
+        return nil
+    }
+
+    func recoveredFormTitle(for buyer: String) -> String? {
+        guard isWebsiteForm, !conflict, !buyer.isEmpty,
+              inquiry.email.caseInsensitiveCompare(buyer) == .orderedSame,
+              !Self.isGenericFormTitle(inquiry.title) else { return nil }
+        return inquiry.title
+    }
+
     static func isGenericFormTitle(_ title: String) -> Bool {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return true }
-        return trimmed.range(of: #"(?i)^(?:\[[^\[\]]+\]\s*)?(?:new\s+)?(?:form|contact)\s+(?:submission|notification|inquiry)(?:\s*\[[^\[\]]+\])?$"#, options: .regularExpression) != nil
+        return trimmed.range(of: #"(?i)^(?:(?:re|fw|fwd|aw|sv)\s*:\s*)*(?:\[[^\[\]]+\]\s*)?(?:new\s+)?(?:form|contact)\s+(?:submission|notification|inquiry)(?:\s*\[[^\[\]]+\])?$"#, options: .regularExpression) != nil
     }
 
     static func formSubjectName(_ subject: String) -> String? {
@@ -360,7 +465,7 @@ struct AtlasIntake: Identifiable, Sendable {
     func link(to item: AtlasInquiry, source: String) -> AtlasLink? {
         guard let key, let account, let stableID else { return nil }
         return AtlasLink(key: key, account: account, stableID: stableID, inquiry: item.id,
-                         source: source, url: submissionURL, subject: originalSubject, date: date)
+                         source: source, url: submissionURL, subject: originalSubject, date: date, rfcMessageID: rfcMessageID)
     }
 
     static func reply(for item: AtlasInquiry) -> (String,String) {

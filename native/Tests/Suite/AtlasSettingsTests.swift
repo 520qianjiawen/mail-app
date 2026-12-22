@@ -4,6 +4,10 @@ func runAtlasSettingsTests(_ check: (Bool, String) -> Void) async {
     let now = Date(timeIntervalSince1970: 1_800_000_000)
     let inbox = "fixture-account"
     var configuration = AtlasConfiguration()
+    check(configuration.sources.isEmpty && configuration.activeProductKeywords.isEmpty,
+          "Fresh configuration contains no hardcoded company domains or industry keywords")
+    configuration.sources = [.init(domain: "energycle.com"), .init(domain: "rumtoo.com"), .init(domain: "recyclemachine.net")]
+    configuration.productKeywords = [" shredder ", "SHREDDER", "", "EVA foam"]
     check(!configuration.includes(inbox) && !configuration.allowsAutomatic(inbox, receivedAt: now, now: now),
           "Manual and automatic intake both start off for unjoined accounts")
     configuration.setIncluded(true, accountID: inbox)
@@ -19,6 +23,18 @@ func runAtlasSettingsTests(_ check: (Bool, String) -> Void) async {
     check(configuration.category(submission: "https://www.old-energycle.example/contact", mailbox: inbox,
                                  original: AtlasIntake.direct) == "energycle.com",
           "Explicit hostname matches normalized verified alias")
+    check(configuration.activeProductKeywords == ["shredder", "EVA foam"],
+          "Product keywords trim blanks and deduplicate case-insensitively")
+    check(AtlasConfiguration.businessDomain(fromEmail: "sales@acme.com") == "acme.com" &&
+          AtlasConfiguration.businessDomain(fromEmail: "user@gmail.com") == nil &&
+          AtlasConfiguration.businessDomain(fromEmail: "user@qq.com") == nil,
+          "Business domain is derived from corporate mailbox while public webmail is skipped")
+    check(configuration.category(submission: "https://www.acme.com/contact/", mailbox: inbox,
+                                 original: AtlasIntake.direct, extraDomains: ["acme.com"]) == "acme.com",
+          "Unconfigured corporate mailbox domain automatically classifies matching form links")
+    check(configuration.category(submission: "https://acme.com.evil.example/form", mailbox: inbox,
+                                 original: AtlasIntake.direct, extraDomains: ["acme.com"]) == AtlasIntake.unknown,
+          "Lookalike domain never matches derived mailbox domain")
     check(configuration.category(submission: "https://rumtoo.com.attacker.example/form", mailbox: inbox,
                                  original: AtlasIntake.direct) == AtlasIntake.unknown,
           "Lookalike site cannot fall through to mailbox binding")
@@ -83,6 +99,35 @@ func runAtlasSettingsTests(_ check: (Bool, String) -> Void) async {
         excluded.setIncluded(false, accountID: inbox)
         check(!excluded.includes(inbox) && excluded.mailboxes[inbox]?.autoIntakeSince == nil,
               "Removing account revokes automatic intake without changing history")
+
+        // Verify Atlas Mail storage directory resolution and one-time legacy migration.
+        let freshRoot = dir.appendingPathComponent("fresh-support", isDirectory: true)
+        try FileManager.default.createDirectory(at: freshRoot, withIntermediateDirectories: true)
+        let freshResolved = AtlasStorage.resolvedDirectory(under: freshRoot)
+        check(freshResolved.lastPathComponent == AtlasStorage.currentFolderName,
+              "Fresh installs use Atlas Mail data directory")
+
+        let legacyRoot = dir.appendingPathComponent("legacy-support", isDirectory: true)
+        let legacyDir = legacyRoot.appendingPathComponent(AtlasStorage.legacyRelativePath, isDirectory: true)
+        try FileManager.default.createDirectory(at: legacyDir, withIntermediateDirectories: true)
+        try Data("keep-me".utf8).write(to: legacyDir.appendingPathComponent("crm.sqlite"))
+        let migrated = AtlasStorage.resolvedDirectory(under: legacyRoot)
+        check(migrated.lastPathComponent == AtlasStorage.currentFolderName &&
+              !FileManager.default.fileExists(atPath: legacyDir.path) &&
+              (try? Data(contentsOf: migrated.appendingPathComponent("crm.sqlite"))) == Data("keep-me".utf8),
+              "Legacy Mail Lite/Native directory migrates cleanly into Atlas Mail")
+
+        let bothRoot = dir.appendingPathComponent("both-support", isDirectory: true)
+        let bothCurrent = bothRoot.appendingPathComponent(AtlasStorage.currentFolderName, isDirectory: true)
+        let bothLegacy = bothRoot.appendingPathComponent(AtlasStorage.legacyRelativePath, isDirectory: true)
+        try FileManager.default.createDirectory(at: bothCurrent, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: bothLegacy, withIntermediateDirectories: true)
+        try Data("new".utf8).write(to: bothCurrent.appendingPathComponent("crm.sqlite"))
+        try Data("old".utf8).write(to: bothLegacy.appendingPathComponent("crm.sqlite"))
+        let kept = AtlasStorage.resolvedDirectory(under: bothRoot)
+        check(kept == bothCurrent &&
+              (try? Data(contentsOf: bothCurrent.appendingPathComponent("crm.sqlite"))) == Data("new".utf8),
+              "Existing Atlas Mail directory is never overwritten by legacy data")
     } catch {
         check(false, "Settings and backup fixture failed: \(String(describing: error))")
     }

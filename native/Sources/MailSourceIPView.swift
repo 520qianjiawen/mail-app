@@ -5,8 +5,7 @@ import UniformTypeIdentifiers
 @MainActor final class MailIPLocationStore: ObservableObject {
     static let shared = MailIPLocationStore()
     static var databaseURL: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Mail Lite/Native/ip-location/QQWry.Dat")
+        AtlasStorage.defaultDirectory.appendingPathComponent("ip-location/QQWry.Dat")
     }
     @Published private(set) var database: MailIPDatabase?
     @Published private(set) var busy = false

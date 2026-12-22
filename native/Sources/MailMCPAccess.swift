@@ -32,6 +32,10 @@ enum MailMCPAccess {
         for i in stored.indices { difference |= stored[i] ^ supplied[i] }
         return difference == 0
     }
+
+    static func isAuthorized(verifiers: [String], authorization: String?) -> Bool {
+        verifiers.contains { isAuthorized(verifier: $0, authorization: authorization) }
+    }
 }
 
 struct MCPAttachmentStore {

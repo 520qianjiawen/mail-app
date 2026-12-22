@@ -18,7 +18,8 @@ root = Path(__file__).resolve().parents[1]
 dist = root / 'dist'
 installed = Path('/Applications/Atlas Mail.app')
 register = '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister'
-ids = {'local.mail-lite.native', 'local.mail-lite.desktop'}
+import os
+ids = {'com.atlasmail.app', 'local.mail-lite.native', 'local.mail-lite.desktop'}
 
 def info(app):
     with (app / 'Contents/Info.plist').open('rb') as stream:
@@ -49,9 +50,15 @@ def main():
     release = json.loads((root / 'package.json').read_text())['version']
     current = version(release)
     metadata = info(installed)
-    assert metadata.get('CFBundleIdentifier') == 'local.mail-lite.native'
+    expected_bundle_id = os.environ.get('ATLAS_BUNDLE_ID', 'com.atlasmail.app')
+    ids.add(expected_bundle_id)
+    assert metadata.get('CFBundleIdentifier') == expected_bundle_id
     assert metadata.get('CFBundleShortVersionString') == release, 'Install the latest release before cleanup'
-    installer = dist / f'Atlas-Mail-{release}-arm64.dmg'
+    installer = next(
+        (dist / f'Atlas-Mail-{release}-{arch}.dmg' for arch in ('universal', 'arm64', 'x86_64')
+         if (dist / f'Atlas-Mail-{release}-{arch}.dmg').is_file()),
+        dist / f'Atlas-Mail-{release}-universal.dmg',
+    )
     assert installer.is_file() and not installer.is_symlink()
     subprocess.run(['/usr/bin/codesign', '--verify', '--deep', '--strict', str(installed)], check=True)
     if not args.dry_run:
@@ -69,7 +76,7 @@ def main():
                 data = info(app)
                 if data.get('CFBundleIdentifier') in ids and version(data['CFBundleShortVersionString']) <= current:
                     candidates.append(folder)
-        match = re.fullmatch(r'(?:Atlas-Mail|Mail-Lite)-(\d+\.\d+\.\d+)-arm64\.(dmg|zip|pkg)', folder.name)
+        match = re.fullmatch(r'(?:Atlas-Mail|Mail-Lite)-(\d+\.\d+\.\d+)-(?:universal|arm64|x86_64)\.(dmg|zip|pkg)', folder.name)
         if match and folder.is_file() and folder != installer and version(match[1]) <= current:
             candidates.append(folder)
     for archive in sorted((root / 'analysis').rglob('*.zip')):

@@ -1,7 +1,8 @@
 import Foundation
 import CryptoKit
 
-/// Local encrypted secret store under `~/Library/Application Support/Mail Lite/Native/`.
+/// Local encrypted secret store under `~/Library/Application Support/Atlas Mail/`
+/// (migrating automatically from legacy `Mail Lite/Native/` when present).
 /// Replaces macOS Keychain calls so ad-hoc signed personal builds never trigger repeated
 /// Keychain password prompts on launch or after upgrades.
 final class LocalSecretStore: @unchecked Sendable {
@@ -19,8 +20,7 @@ final class LocalSecretStore: @unchecked Sendable {
     }
 
     init(directory: URL? = nil) {
-        let base = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Mail Lite/Native", isDirectory: true)
+        let base = directory ?? AtlasStorage.defaultDirectory
         self.directoryURL = base
         self.keyURL = base.appendingPathComponent(".vault.key")
         self.vaultURL = base.appendingPathComponent("vault.bin")

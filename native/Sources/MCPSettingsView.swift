@@ -31,7 +31,7 @@ struct MCPSettingsView: View {
                         Toggle("启用本地 MCP 服务", isOn: Binding(
                             get: { state.preferences.value.mcpEnabled },
                             set: { enabled in
-                                if enabled && !MailMCPAccess.validVerifier(state.preferences.value.mcpTokenVerifier) {
+                                if enabled && state.preferences.value.allMCPTokenVerifiers.isEmpty {
                                     copiedNotice = "请先生成或保存令牌，再启用 MCP。"
                                     return
                                 }
@@ -133,30 +133,28 @@ struct MCPSettingsView: View {
                         SecureField("32–128 位，字母、数字、- 或 _", text: $tokenText)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 11.5, design: .monospaced))
-                            .frame(minWidth: 140, maxWidth: .infinity)
+                            .frame(minWidth: 120, maxWidth: .infinity)
                         Button("保存") {
                             let token = tokenText.trimmingCharacters(in: .whitespacesAndNewlines)
                             guard let verifier = MailMCPAccess.verifier(for: token) else {
                                 copiedNotice = "令牌应为 32–128 位，仅使用字母、数字、- 或 _。"
                                 return
                             }
-                            if savePreferences({ $0.mcpTokenVerifier = verifier }) {
-                                tokenText = token
-                                copiedNotice = "已保存访问令牌，请复制配置。"
-                            }
+                            appendToken(token: token, verifier: verifier, notice: "已保存并添加到下方令牌列表，原有令牌继续有效。")
                         }
                         .buttonStyle(GhostButtonStyle(tint: Palette.accent))
                         .fixedSize()
                         Button("随机生成") {
                             let generated = "am_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-                            if let verifier = MailMCPAccess.verifier(for: generated), savePreferences({ $0.mcpTokenVerifier = verifier }) {
-                                tokenText = generated
-                                copiedNotice = "已生成并保存新令牌"
+                            if let verifier = MailMCPAccess.verifier(for: generated) {
+                                appendToken(token: generated, verifier: verifier, notice: "已生成并添加到下方列表，之前配置的 AI 不会失效。")
                             }
                         }
                         .buttonStyle(GhostButtonStyle())
                         .fixedSize()
                     }
+
+                    savedTokensSection
                 }
             }
 
@@ -244,7 +242,120 @@ struct MCPSettingsView: View {
     }
 
     private var canCopyConfiguration: Bool {
-        MailMCPAccess.verifier(for: tokenText) == state.preferences.value.mcpTokenVerifier
+        guard let verifier = MailMCPAccess.verifier(for: tokenText) else { return false }
+        return state.preferences.value.allMCPTokenVerifiers.contains(verifier)
+    }
+
+    private var selectedClientLabel: String {
+        switch selectedClient {
+        case 0: return "Claude"
+        case 1: return "Gemini / IDE"
+        case 2: return "Codex"
+        default: return "本机 HTTP"
+        }
+    }
+
+    private func maskedPrefix(for token: String) -> String {
+        let head = String(token.prefix(8))
+        let tail = String(token.suffix(4))
+        return "\(head)…\(tail)"
+    }
+
+    private func appendToken(token: String, verifier: String, notice: String) {
+        let alreadyExists = state.preferences.value.allMCPTokenVerifiers.contains(verifier)
+        if alreadyExists {
+            tokenText = token
+            copiedNotice = "该令牌已在下方有效列表中，可直接复制配置。"
+            return
+        }
+        let nextIndex = state.preferences.value.mcpTokens.count + 1
+        let record = MCPTokenRecord(
+            name: "\(selectedClientLabel) #\(nextIndex)",
+            prefix: maskedPrefix(for: token),
+            verifier: verifier
+        )
+        if savePreferences({ $0.mcpTokens.append(record) }) {
+            tokenText = token
+            copiedNotice = notice
+        }
+    }
+
+    private func removeToken(id: String) {
+        savePreferences {
+            $0.mcpTokens.removeAll { $0.id == id }
+            if $0.allMCPTokenVerifiers.isEmpty { $0.mcpEnabled = false }
+        }
+        copiedNotice = "已删除该令牌"
+    }
+
+    private func removeLegacyToken() {
+        savePreferences {
+            $0.mcpTokenVerifier = ""
+            if $0.allMCPTokenVerifiers.isEmpty { $0.mcpEnabled = false }
+        }
+        copiedNotice = "已删除原有令牌"
+    }
+
+    @ViewBuilder
+    private var savedTokensSection: some View {
+        let records = state.preferences.value.mcpTokens
+        let legacyVerifier = state.preferences.value.mcpTokenVerifier
+        let hasLegacy = MailMCPAccess.validVerifier(legacyVerifier) && !records.contains(where: { $0.verifier == legacyVerifier })
+        let total = records.count + (hasLegacy ? 1 : 0)
+        if total > 0 {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("已保存的令牌（\(total) 个有效，删除前不会失效）")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Palette.secondaryText)
+                VStack(spacing: 0) {
+                    if hasLegacy {
+                        HStack(spacing: 8) {
+                            Image(systemName: "key.fill")
+                                .font(.system(size: 10))
+                                .foregroundStyle(Palette.accent)
+                            Text("原有主令牌")
+                                .font(.system(size: 11.5, weight: .medium))
+                            Text("已保存（早期版本）")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(Palette.tertiaryText)
+                            Spacer(minLength: 4)
+                            Button("删除") { removeLegacyToken() }
+                                .buttonStyle(GhostButtonStyle(tint: Palette.rose))
+                                .fixedSize()
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        if !records.isEmpty { DividerLine() }
+                    }
+                    ForEach(Array(records.enumerated()), id: \.element.id) { idx, record in
+                        HStack(spacing: 8) {
+                            Image(systemName: "key.fill")
+                                .font(.system(size: 10))
+                                .foregroundStyle(Palette.accent)
+                            Text(record.name)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .lineLimit(1)
+                            Text(record.prefix)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(Palette.secondaryText)
+                            Spacer(minLength: 4)
+                            Text(record.createdAt, format: .dateTime.month(.twoDigits).day(.twoDigits).hour().minute())
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(Palette.tertiaryText)
+                            Button("删除") { removeToken(id: record.id) }
+                                .buttonStyle(GhostButtonStyle(tint: Palette.rose))
+                                .fixedSize()
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        if idx + 1 < records.count { DividerLine() }
+                    }
+                }
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.035)))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.hairline, lineWidth: 0.5))
+            }
+            .padding(.top, 2)
+        }
     }
 
     private func clientSnippet(includeSecret: Bool) -> String {

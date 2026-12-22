@@ -990,6 +990,8 @@ enum IMAPClient {
             message.imapReplyHeader = headers["in-reply-to"] ?? ""
             message.imapReferenceHeader = headers["references"] ?? ""
             message.imapMessageID = headers["message-id"]
+            let rawRecipients = [headers["to"], headers["cc"]].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ")
+            if !rawRecipients.isEmpty { message.recipientHeader = rawRecipients }
             message.status2 = status2
             result.append(message)
         }

@@ -38,7 +38,7 @@ enum AtlasImport {
         }
     }
 
-    static func file(_ url: URL) throws -> Entry {
+    static func file(_ url: URL, knownSources: [String] = []) throws -> Entry {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
@@ -53,29 +53,29 @@ enum AtlasImport {
                   !part.isEmpty else { break }
             data.append(part)
         }
-        return try parseRFC(data)
+        return try parseRFC(data, knownSources: knownSources)
     }
 
-    static func paste(_ text: String) throws -> Entry {
+    static func paste(_ text: String, knownSources: [String] = []) throws -> Entry {
         guard !text.isEmpty, text.utf8.count <= maxBytes else { throw Invalid.size }
         let data = Data(text.utf8)
         let header = text.prefix(8192).replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n\n").first ?? ""
         func has(_ names: String) -> Bool {
             header.range(of: "(?m)^(?:\(names)):[^\\n]+", options: [.regularExpression, .caseInsensitive]) != nil
         }
-        if has("from|reply-to") && has("date|to|message-id|mime-version|subject") { return try parseRFC(data) }
-        let proposal = AtlasIntake.parse(text)
+        if has("from|reply-to") && has("date|to|message-id|mime-version|subject") { return try parseRFC(data, knownSources: knownSources) }
+        let proposal = AtlasIntake.parse(text, knownSources: knownSources)
         return external(proposal, data: data, subject: proposal.inquiry.title, label: "粘贴邮件")
     }
 
-    static func parseRFC(_ data: Data) throws -> Entry {
+    static func parseRFC(_ data: Data, knownSources: [String] = []) throws -> Entry {
         guard !data.isEmpty, data.count <= maxBytes else { throw Invalid.size }
         let parsed = MIMECodec.parse(rawData: data)
         guard !parsed.from.isEmpty || !parsed.replyTo.isEmpty, !parsed.html.isEmpty || !parsed.plainText.isEmpty
         else { throw Invalid.message }
         let text = parsed.plainText.isEmpty || parsed.plainText == MailHTML.plainText(parsed.html)
             ? unquotedHTML(parsed.html) : parsed.plainText
-        var proposal = AtlasIntake.parse(text, subject: parsed.subject, from: parsed.from, replyTo: parsed.replyTo)
+        var proposal = AtlasIntake.parse(text, subject: parsed.subject, from: parsed.from, replyTo: parsed.replyTo, knownSources: knownSources)
         proposal.date = parsed.date
         var entry = external(proposal, data: data, subject: parsed.subject, label: "本地 .eml")
         entry.sender = String(parsed.from.prefix(512))

@@ -45,7 +45,7 @@ struct AtlasIntakeEditor: View {
                         Label("客户地址与 Reply-To 不一致，请人工核对。", systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
                         ForEach(parsed.candidates, id: \.self) { email in Button(email) { row.email = email } }
                     }
-                    AtlasFields(row: $row, showsContactFields: existing == nil)
+                    AtlasFields(row: $row, sourceNames: crm.data.configuration.sourceNames, showsContactFields: existing == nil)
                     if let signature = parsed.signature {
                         AtlasSignatureEvidence(signature: signature, previous: existing.flatMap { crm.data.inquiry($0) } ?? reuse.flatMap { id in candidates.first { $0.contactID == id } })
                     }
@@ -102,14 +102,15 @@ struct AtlasIntakeEditor: View {
 
 private struct AtlasFields: View {
     @Binding var row: AtlasInquiry
+    var sourceNames: [String] = []
     var showsContactFields = true
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             TextField("询盘主题", text: $row.title)
             TextField("客户邮箱", text: $row.email)
             Picker("网站来源", selection: $row.source) {
-                ForEach(AtlasIntake.sources + [AtlasIntake.direct, AtlasIntake.unknown], id: \.self) { Text($0) }
-                if !(AtlasIntake.sources + [AtlasIntake.direct, AtlasIntake.unknown]).contains(row.source) {
+                ForEach(sourceNames + [AtlasIntake.direct, AtlasIntake.unknown], id: \.self) { Text($0) }
+                if !(sourceNames + [AtlasIntake.direct, AtlasIntake.unknown]).contains(row.source) {
                     Text(row.source.isEmpty ? "来源待确认" : row.source).tag(row.source)
                 }
             }
@@ -276,7 +277,7 @@ private struct AtlasEditSheet: View {
     var body: some View {
         VStack(alignment: .leading) {
             Text("编辑询盘").font(.title2.bold())
-            ScrollView { AtlasFields(row: $row) }
+            ScrollView { AtlasFields(row: $row, sourceNames: crm.data.configuration.sourceNames) }
             HStack {
                 Spacer(); Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("保存") {

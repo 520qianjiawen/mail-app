@@ -45,4 +45,58 @@ func runAtlasSignatureTests(_ check: (Bool, String) -> Void) {
     check(existing.company == "Verified Company" && existing.jobTitle == "Verified Role", "existing verified values are never overwritten")
     let notSignature = AtlasIntake.parse("Please ask your Sales Manager about the quote.", from: "sender@northfield.example")
     check(notSignature.signature == nil, "not a signature without a closing boundary")
+
+    // Compound Mobile/WhatsApp label (real Argentine inquiry format).
+    let diego = AtlasIntake.parse("""
+    Please quote a belt conveyor.
+
+    Best regards,
+    Ing. Diego Leiva
+    IM Industrial SA
+    Santa Fe, Argentina
+    Mobile/WhatsApp: +54 9 342 6103925
+    """, subject: "Quote request", from: "diegol@imindustrial.com.ar")
+    check(diego.inquiry.phone == "+54 9 342 6103925", "compound Mobile/WhatsApp label extracted")
+
+    // Multilingual slash-joined closing + Spanish De: history marker must not leak own number.
+    let lina = AtlasIntake.parse("""
+    Please provide technical specifications.
+
+    Saludos/Kind Regards/Saygılarıml
+    Lina Medina
+    Coordinadora de Compras
+    Cell: (809) 857-2409
+    Tel: 809-529-5358 Ext. 203
+    Manzana 2B, Naves 13 & 14
+
+    De: Rumtoo <sales@recyclemachine.net>
+    Enviado: lunes, 21 de diciembre de 2026 10:48 a. m.
+    +1 332 250 1915 / WhatsApp
+    """, subject: "RE: Single Shaft Shredder Inquiry", from: "purchases@voidtechdr.com")
+    check(lina.inquiry.phone == "(809) 857-2409", "multilingual closing extracts customer cell and stops before De: quote")
+    check(lina.inquiry.jobTitle == "Coordinadora de Compras", "Spanish Coordinadora de Compras recognized as title")
+
+    // Pipe-separated, abbreviation, number-first, and wa.me link formats.
+    let piped = AtlasIntake.parse("Thanks,\nSales Director | Tel: +44 20 7946 0123 | WhatsApp: +44 7700 900123", from: "buyer@uk.example")
+    check(piped.inquiry.phone == "+44 20 7946 0123", "pipe-separated signature phone extracted")
+    let abbrev = AtlasIntake.parse("Regards,\nM: +49 170 1234567", from: "buyer@de.example")
+    check(abbrev.inquiry.phone == "+49 170 1234567", "M: abbreviation phone extracted")
+    let waLink = AtlasIntake.parse("Cheers,\nChat: https://wa.me/5511999999999", from: "buyer@br.example")
+    check(waLink.inquiry.phone == "+5511999999999", "wa.me link extracted from signature")
+    let numFirst = AtlasIntake.parse("Regards,\n+55 47 99710-6562 / WhatsApp", from: "buyer@br2.example")
+    check(numFirst.inquiry.phone == "+55 47 99710-6562", "number-first WhatsApp line extracted")
+
+    // Website form WhatsApp field before submission URL is parsed; relay footer phone stays ignored.
+    let formPhone = AtlasIntake.parse("""
+    Name: Buyer
+    Company: Real Buyer
+    Email: buyer@another.example
+    WhatsApp: +55 11 98888-7777
+    Your message: Please quote a machine.
+    This form submitted at: https://www.rumtoo.com/contact/
+    Best regards,
+    Relay Service LLC
+    Phone: +1 (202) 555-0109
+    """, from: "no-reply@forms.example", replyTo: "buyer@another.example")
+    check(formPhone.inquiry.phone == "+55 11 98888-7777", "form WhatsApp field before source URL extracted without relay footer")
 }

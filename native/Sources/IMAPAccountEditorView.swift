@@ -149,7 +149,7 @@ struct IMAPAccountEditorView: View {
                                     .textFieldStyle(.roundedBorder)
                             }
                             fieldRow("发件人显示名") {
-                                TextField("可选，例如：Cavon / 公司名", text: $displayName)
+                                TextField("可选，例如：姓名 / 公司名", text: $displayName)
                                     .textFieldStyle(.roundedBorder)
                             }
                         }

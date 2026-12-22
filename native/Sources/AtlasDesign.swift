@@ -15,17 +15,36 @@ enum AtlasVisual {
         case .pricing: return Color(red: 0.75, green: 0.45, blue: 0.22)
         case .quoted: return violet
         case .negotiation: return Color(red: 0.49, green: 0.38, blue: 0.84)
-        case .won: return .indigo
+        case .won: return Color(red: 0.18, green: 0.43, blue: 0.30)
         case .lost: return Color(red: 0.42, green: 0.47, blue: 0.56)
         }
     }
-    static func sources(_ domain: String) -> Color {
-        switch domain {
-        case "energycle.com": return Color(red: 0.27, green: 0.46, blue: 1)
-        case "rumtoo.com": return Color(red: 0.63, green: 0.48, blue: 0.98)
-        case "recyclemachine.net": return Color(red: 0.95, green: 0.61, blue: 0.30)
-        default: return lightBlue.opacity(0.76)
+    static func stageInk(_ stage: AtlasStage, dark: Bool) -> Color {
+        guard dark else { return Self.stage(stage) }
+        switch stage {
+        case .fresh, .quoted: return Palette.label("#D7CAFF")
+        case .qualify, .pricing: return Palette.label("#F0CA86")
+        case .followup: return Palette.label("#A8DCE6")
+        case .negotiation: return Palette.label("#B4CBFA")
+        case .won: return Palette.label("#A7DCB7")
+        case .lost: return Palette.label("#C1C4D2")
         }
+    }
+    private static let sourcePalette: [Color] = [
+        Color(red: 0.27, green: 0.46, blue: 1.00),
+        Color(red: 0.63, green: 0.48, blue: 0.98),
+        Color(red: 0.95, green: 0.61, blue: 0.30),
+        Color(red: 0.20, green: 0.66, blue: 0.56),
+        Color(red: 0.87, green: 0.38, blue: 0.52),
+        Color(red: 0.30, green: 0.62, blue: 0.90)
+    ]
+
+    static func sources(_ domain: String) -> Color {
+        guard !domain.isEmpty, domain != AtlasIntake.direct, domain != AtlasIntake.unknown else {
+            return lightBlue.opacity(0.76)
+        }
+        let hash = domain.lowercased().utf8.reduce(UInt64(5381)) { ($0 &* 33) &+ UInt64($1) }
+        return sourcePalette[Int(hash % UInt64(sourcePalette.count))]
     }
 }
 
@@ -47,14 +66,14 @@ private struct AtlasContours: View {
                     else { path.addLine(to: CGPoint(x: x, y: y)) }
                 }
                 path.closeSubpath()
-                context.stroke(path, with: .color(AtlasVisual.lightBlue.opacity(ring.isMultiple(of: 4) ? 0.29 : 0.14)), lineWidth: 0.75)
+                context.stroke(path, with: .color(AtlasVisual.lightBlue.opacity(ring.isMultiple(of: 4) ? 0.18 : 0.09)), lineWidth: 0.75)
             }
             var sight = Path()
             sight.move(to: CGPoint(x: center.x - 9, y: center.y))
             sight.addLine(to: CGPoint(x: center.x + 9, y: center.y))
             sight.move(to: CGPoint(x: center.x, y: center.y - 9))
             sight.addLine(to: CGPoint(x: center.x, y: center.y + 9))
-            context.stroke(sight, with: .color(.white.opacity(0.55)), lineWidth: 0.75)
+            context.stroke(sight, with: .color(.white.opacity(0.30)), lineWidth: 0.75)
         }.accessibilityHidden(true).allowsHitTesting(false)
     }
 }
@@ -64,68 +83,50 @@ struct AtlasPipelineCard: View {
     let selected: AtlasStage?
     let date: Date
     let source: String
+    var columns: Int = 8
     let choose: (AtlasStage) -> Void
-    private var total: Int { counts.values.reduce(0, +) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Label("销售管线", systemImage: "point.3.connected.trianglepath.dotted")
-                        .font(.system(size: 12, weight: .semibold)).foregroundStyle(AtlasVisual.lightBlue)
-                    Text(source.isEmpty ? "全渠道询盘" : source)
-                        .font(.system(size: 31, weight: .semibold)).lineLimit(1)
-                        .accessibilityAddTraits(.isHeader)
-                    Text("按阶段查看当前询盘")
-                        .font(.system(size: 12)).foregroundStyle(.white.opacity(0.75))
-                }
-                Spacer(minLength: 8)
-                Text(date, format: .dateTime.month().day().weekday(.abbreviated))
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced)).lineLimit(1)
-                    .foregroundStyle(.white.opacity(0.80)).padding(.horizontal, 10).padding(.vertical, 7)
-                    .background(.black.opacity(0.19), in: Capsule())
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("销售管线 · 全部日期", systemImage: "point.3.connected.trianglepath.dotted")
+                    .font(.system(size: 12, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 6)
+                Text(source.isEmpty ? "全部网站来源" : source)
+                    .font(.caption).monospacedDigit().lineLimit(1)
+                    .foregroundStyle(.white.opacity(0.83))
             }
-            HStack(spacing: 3) {
-                ForEach(AtlasStage.allCases) { stage in
-                    let count = counts[stage, default: 0]
-                    GeometryReader { geometry in
-                        Capsule().fill(.white.opacity(0.12)).overlay(alignment: .leading) {
-                            if count > 0 {
-                                Capsule().fill(AtlasVisual.lightBlue.opacity(stage == selected ? 1 : 0.70))
-                                    .frame(width: max(3, geometry.size.width * CGFloat(count) / CGFloat(max(1, total))))
-                            }
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(minimum: 55), spacing: 5), count: columns), spacing: 5) {
+                ForEach(AtlasStage.allCases) { item in
+                    Button { choose(item) } label: {
+                        HStack(spacing: 3) {
+                            Text(item.label).lineLimit(1).minimumScaleFactor(0.78)
+                            Spacer(minLength: 0)
+                            Text(counts[item, default: 0].formatted())
+                                .monospacedDigit().fontWeight(.semibold).lineLimit(1).minimumScaleFactor(0.7)
                         }
-                    }.frame(height: 3)
-                }
-            }.accessibilityHidden(true)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 7) {
-                    ForEach(AtlasStage.allCases) { item in
-                        Button { choose(item) } label: {
-                            HStack(spacing: 6) {
-                                Text(item.label).lineLimit(1)
-                                Text(counts[item, default: 0].formatted()).monospacedDigit().fontWeight(.semibold)
-                            }.font(.system(size: 11))
-                                .padding(.horizontal, 9).padding(.vertical, 7)
-                                .background(item == selected ? .white.opacity(0.25) : .white.opacity(0.09), in: Capsule())
-                                .overlay(Capsule().strokeBorder(.white.opacity(item == selected ? 0.6 : 0.12)))
-                        }.buttonStyle(.plain).accessibilityAddTraits(item == selected ? .isSelected : [])
+                        .font(.system(size: 11))
+                        .padding(.horizontal, 6).frame(height: 30)
+                        .background(.white.opacity(item == selected ? 0.26 : 0.10), in: RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.white.opacity(item == selected ? 0.58 : 0.10)))
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(item == selected ? .isSelected : [])
                 }
             }
-        }.padding(21)
+        }.padding(12)
             .foregroundStyle(.white)
             .background {
                 ZStack {
                     LinearGradient(colors: [AtlasVisual.navy, Palette.brandFill],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing)
+                                   startPoint: .leading, endPoint: .trailing)
                     AtlasContours()
-                    LinearGradient(colors: [AtlasVisual.navy.opacity(0.86), AtlasVisual.navy.opacity(0.04)],
+                    LinearGradient(colors: [AtlasVisual.navy.opacity(0.88), AtlasVisual.navy.opacity(0.06)],
                                    startPoint: .leading, endPoint: .trailing)
                 }
             }
-            .clipShape(RoundedRectangle(cornerRadius: 18))
-            .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(.white.opacity(0.09)))
+            .clipShape(RoundedRectangle(cornerRadius: 11))
+            .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(.white.opacity(0.09)))
     }
 }
 

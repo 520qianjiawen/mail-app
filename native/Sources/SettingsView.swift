@@ -34,6 +34,7 @@ struct SettingsView: View {
     @State private var oauthClientID = ZohoOAuthAppConfig.clientID
     @State private var oauthClientSecret = ZohoOAuthAppConfig.clientSecret
     @State private var oauthConfigNotice: String?
+    @State private var showingOAuthHelp = false
     init(state: AppState, initialSection: Int = 0) { self.state = state; _section = State(initialValue: initialSection) }
 
     private let navItems: [(String, String)] = [
@@ -220,6 +221,16 @@ struct SettingsView: View {
                 } label: { Label("Zoho（OAuth 登录）", systemImage: "person.badge.key") }
                     .buttonStyle(PrimaryButtonStyle())
                 Button {
+                    showingOAuthHelp = true
+                } label: {
+                    Image(systemName: "questionmark.circle")
+                        .font(.system(size: 15))
+                        .foregroundStyle(Palette.secondaryText)
+                }
+                .buttonStyle(.plain)
+                .help("查看 Zoho OAuth 配置教程")
+                .accessibilityLabel("查看 Zoho OAuth 配置教程")
+                Button {
                     editingIMAPAccount = nil
                     showingIMAPSheet = true
                 } label: { Label("添加通用邮箱（IMAP / SMTP）", systemImage: "envelope.badge.shield.half.filled") }
@@ -229,9 +240,12 @@ struct SettingsView: View {
                 } label: { Label("Zoho（网页登录）…", systemImage: "plus") }
                     .buttonStyle(GhostButtonStyle())
             }
+            .sheet(isPresented: $showingOAuthHelp) {
+                ZohoOAuthHelpSheet()
+            }
             SettingsCard(
                 title: "Zoho OAuth 应用凭据",
-                detail: "在 api-console.zoho.com 创建 Server-based Applications 客户端（回调地址：http://127.0.0.1:53682/oauth/callback，开启 Multi-DC）后填入。"
+                detail: "在 api-console.zoho.com 创建 Server-based Applications 客户端（回调地址：\(ZohoOAuthAppConfig.redirectURI)，开启 Multi-DC）后填入。"
             ) {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
@@ -255,6 +269,14 @@ struct SettingsView: View {
                             }
                         }
                         .buttonStyle(GhostButtonStyle(tint: Palette.accent))
+                        Button {
+                            showingOAuthHelp = true
+                        } label: {
+                            Label("配置教程", systemImage: "questionmark.circle")
+                                .font(.system(size: 11.5))
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Palette.accent)
                         if let notice = oauthConfigNotice {
                             Text(notice).font(.system(size: 11)).foregroundStyle(Palette.secondaryText)
                         } else if !ZohoOAuthAppConfig.isConfigured {
@@ -451,7 +473,7 @@ struct SettingsView: View {
                         Text("通用默认密送地址")
                             .font(.system(size: 12, weight: .medium))
                         HStack {
-                            TextField("例如 archive@energycle.com（多地址用逗号分隔）", text: binding(\.defaultBccAddress))
+                            TextField("例如 archive@example.com（多地址用逗号分隔）", text: binding(\.defaultBccAddress))
                                 .textFieldStyle(.roundedBorder)
                                 .font(.system(size: 12))
                             if !state.preferences.value.defaultBccAddress.isEmpty {
@@ -820,6 +842,126 @@ struct DraftsView: View {
 }
 
 // MARK: - Settings Card Component
+
+private struct ZohoOAuthHelpSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var copiedLabel: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("Zoho OAuth 登录配置教程", systemImage: "person.badge.key")
+                    .font(.system(size: 17, weight: .semibold))
+                Spacer()
+                Button("完成") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+            Text("团队同事可共用同一个客户端凭据（直接填入即可）；各自授权的登录令牌仅保存在各自电脑上，互不影响。")
+                .font(.system(size: 12))
+                .foregroundStyle(Palette.secondaryText)
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    stepBlock(number: "1", title: "打开 Zoho API 控制台并新建客户端") {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 6) {
+                                Text("访问")
+                                Link("https://api-console.zoho.com", destination: URL(string: "https://api-console.zoho.com")!)
+                                    .foregroundStyle(Palette.accent)
+                                Text("→ ADD CLIENT → 选择")
+                                Text("Server-based Applications").fontWeight(.semibold)
+                            }
+                            .font(.system(size: 12))
+                            Text("注意：请勿选择 Self Client 或 Client-based Applications（前者不支持浏览器回调，后者不返回长期 refresh_token）。")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(Palette.secondaryText)
+                        }
+                    }
+                    stepBlock(number: "2", title: "按以下内容逐项填写并点击 CREATE") {
+                        VStack(alignment: .leading, spacing: 6) {
+                            copyRow(label: "Client Name", value: "Atlas Mail")
+                            copyRow(label: "Homepage URL", value: "http://\(ZohoOAuthAppConfig.callbackHost)")
+                            copyRow(label: "Authorized Redirect URIs", value: ZohoOAuthAppConfig.redirectURI)
+                            Text("回调地址必须一字不差：必须是 127.0.0.1（不能写成 localhost），末尾不要加斜杠 /。")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(Palette.secondaryText)
+                        }
+                    }
+                    stepBlock(number: "3", title: "开启多数据中心（可选）") {
+                        Text("如果邮箱不在 zoho.com（例如 .com.cn、.eu、.in 等），进入该客户端的 Settings 标签页开启 Multi-DC 并勾选对应地区。")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Palette.secondaryText)
+                    }
+                    stepBlock(number: "4", title: "填回 Atlas Mail 并完成授权") {
+                        Text("在客户端的 Client Secret 标签页复制 Client ID（以 1000. 开头）与 Client Secret，填回「设置 → 账号 → Zoho OAuth 应用凭据」点击保存，再点击「Zoho（OAuth 登录）」并在浏览器点击 Accept。")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Palette.secondaryText)
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("多账号与常见排查").font(.system(size: 12.5, weight: .semibold))
+                        Text("• 添加多个 Zoho 账号：每次授权前先在默认浏览器退出上一个 Zoho 账号（或使用无痕窗口），避免沿用旧账号。")
+                        Text("• Invalid Redirect Uri：检查后台回调地址是否与上方完全一致。")
+                        Text("• invalid_client：确认客户端类型为 Server-based，且 ID / Secret 未多出空格。")
+                        Text("• 端口 \(ZohoOAuthAppConfig.callbackPort) 被占用：关闭占用该端口的程序后重试。")
+                        Text("• 不想配置 OAuth 也可改用「Zoho（网页登录）」或「添加通用邮箱（IMAP / SMTP）」。")
+                    }
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Palette.secondaryText)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.04)))
+                }
+            }
+            if let copiedLabel {
+                Text("已复制：\(copiedLabel)")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Palette.accent)
+            }
+        }
+        .padding(20)
+        .frame(width: 560, height: 520)
+    }
+
+    private func stepBlock<Content: View>(number: String, title: String, @ViewBuilder content: () -> Content) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Text(number)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 20, height: 20)
+                .background(Palette.accent, in: Circle())
+            VStack(alignment: .leading, spacing: 5) {
+                Text(title).font(.system(size: 12.5, weight: .semibold))
+                content()
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func copyRow(label: String, value: String) -> some View {
+        HStack(spacing: 8) {
+            Text(label)
+                .font(.system(size: 11.5))
+                .foregroundStyle(Palette.secondaryText)
+                .frame(width: 150, alignment: .leading)
+            Text(value)
+                .font(.system(size: 11.5, design: .monospaced))
+                .textSelection(.enabled)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 4)
+            Button("复制") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(value, forType: .string)
+                copiedLabel = label
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.04)))
+    }
+}
 
 struct SettingsCard<Content: View>: View {
     let title: String?

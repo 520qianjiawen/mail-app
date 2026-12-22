@@ -40,7 +40,7 @@ import ImageIO
             stop()
             return
         }
-        guard !state.preferences.readError, MailMCPAccess.validVerifier(state.preferences.value.mcpTokenVerifier) else {
+        guard !state.preferences.readError, !state.preferences.value.allMCPTokenVerifiers.isEmpty else {
             stop()
             lastError = "请先生成或保存安全的 MCP 访问令牌。"
             return
@@ -246,7 +246,7 @@ import ImageIO
         }
         func isAdmitted() -> Bool {
             listener != nil && !state.preferences.readError && state.preferences.value.mcpEnabled &&
-            MailMCPAccess.isAuthorized(verifier: state.preferences.value.mcpTokenVerifier, authorization: req.headers["authorization"])
+            MailMCPAccess.isAuthorized(verifiers: state.preferences.value.allMCPTokenVerifiers, authorization: req.headers["authorization"])
         }
         guard isAdmitted() else {
             sendHTTP(connection: connection, status: "401 Unauthorized", extraHeaders: ["WWW-Authenticate": "Bearer"])

@@ -104,6 +104,7 @@ struct MailMessage: Codable, Sendable {
     var imapReplyHeader: String? = nil
     var imapReferenceHeader: String? = nil
     var imapMessageID: String? = nil
+    var recipientHeader: String? = nil
     var key: String {
         let base = "\(accountID):\(remoteID):\(folderID):\(id)"
         return imapUIDValidity.map { "\(base):imap-\($0)" } ?? base
@@ -153,6 +154,11 @@ struct MailMessage: Codable, Sendable {
            let addresses = MailAddresses.validated(Trust.text(rawFrom, limit: 320)), addresses.count == 1 {
             message.fromAddress = addresses[0]
         }
+        let rawRecipients = [row["toAddress"], row["ccAddress"]].compactMap {
+            let text = Trust.text($0, limit: 1000)
+            return text.isEmpty ? nil : text
+        }.joined(separator: ", ")
+        if !rawRecipients.isEmpty { message.recipientHeader = rawRecipients }
         if let id=Trust.numericID(row["threadId"]),id != "0" {message.threadID=id}
         let count = Int(String(describing: row["threadCount"] ?? "0")) ?? 0
         message.threadCount = count > 0 ? count : nil
@@ -216,6 +222,16 @@ struct NativePreferences: Codable {
     var mcpAllowDrafts: Bool = false
     var mcpAllowMutations: Bool = false
     var mcpTokenVerifier: String = ""
+    var mcpTokens: [MCPTokenRecord] = []
+
+    var allMCPTokenVerifiers: [String] {
+        let isValid: (String) -> Bool = { $0.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil }
+        var result = mcpTokens.map(\.verifier).filter(isValid)
+        if isValid(mcpTokenVerifier), !result.contains(mcpTokenVerifier) {
+            result.append(mcpTokenVerifier)
+        }
+        return result
+    }
 
     init() {}
     init(from decoder: Decoder) throws {
@@ -261,7 +277,16 @@ struct NativePreferences: Codable {
         mcpAllowDrafts = adoptedMCPPolicy && ((try? c.decode(Bool.self, forKey: .mcpAllowDrafts)) ?? false)
         mcpAllowMutations = adoptedMCPPolicy && ((try? c.decode(Bool.self, forKey: .mcpAllowMutations)) ?? false)
         mcpTokenVerifier = adoptedMCPPolicy ? ((try? c.decode(String.self, forKey: .mcpTokenVerifier)) ?? "") : ""
+        mcpTokens = adoptedMCPPolicy ? ((try? c.decodeIfPresent([MCPTokenRecord].self, forKey: .mcpTokens)) ?? []) : []
     }
+}
+
+struct MCPTokenRecord: Codable, Hashable, Sendable, Identifiable {
+    var id: String = UUID().uuidString.lowercased()
+    var name: String
+    var prefix: String
+    var verifier: String
+    var createdAt: Date = Date()
 }
 
 struct MailFolder: Codable,Hashable,Sendable,Identifiable {
@@ -349,21 +374,94 @@ enum MailAction:Equatable {
         return body
     }
 }
+enum AtlasStorage {
+    static let currentFolderName = "Atlas Mail"
+    static let legacyParentName = "Mail Lite"
+    static let legacyRelativePath = "Mail Lite/Native"
+    static let legacyBundleID = "local.mail-lite.native"
+    private static let defaultsMigratedKey = "atlas.migratedLegacyDefaults.v1"
+
+    /// Copies non-secret preferences once from the legacy `local.mail-lite.native` defaults
+    /// domain into the current bundle ID domain so upgrades keep OAuth Client ID and UI state.
+    static func migrateLegacyDefaultsIfNeeded(defaults: UserDefaults = .standard) {
+        guard !defaults.bool(forKey: defaultsMigratedKey),
+              let legacy = defaults.persistentDomain(forName: legacyBundleID),
+              !legacy.isEmpty else {
+            defaults.set(true, forKey: defaultsMigratedKey)
+            return
+        }
+        let keys = ["MailLite.ZohoOAuth.ClientID", "atlas.quote.sellers.v1", "atlas.ui.board", "atlas.ui.sidebarWidth"]
+        for key in keys where defaults.object(forKey: key) == nil {
+            if let value = legacy[key] { defaults.set(value, forKey: key) }
+        }
+        defaults.set(true, forKey: defaultsMigratedKey)
+    }
+
+    static var appSupportRoot: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    }
+
+    static var defaultDirectory: URL {
+        resolvedDirectory(under: appSupportRoot)
+    }
+
+    private static let migrationLock = NSLock()
+    private static var migratedRoots = Set<String>()
+
+    /// Resolves `<root>/Atlas Mail`, moving legacy `<root>/Mail Lite/Native` once on first run.
+    /// Existing `Atlas Mail` data is never overwritten. If migration fails, falls back to the
+    /// legacy directory so user data remains accessible.
+    static func resolvedDirectory(under root: URL) -> URL {
+        let fm = FileManager.default
+        let current = root.appendingPathComponent(currentFolderName, isDirectory: true)
+        let legacy = root.appendingPathComponent(legacyRelativePath, isDirectory: true)
+
+        migrationLock.lock()
+        defer { migrationLock.unlock() }
+
+        let key = root.standardizedFileURL.path
+        var currentIsDir: ObjCBool = false
+        let currentExists = fm.fileExists(atPath: current.path, isDirectory: &currentIsDir)
+        var legacyIsDir: ObjCBool = false
+        let legacyExists = fm.fileExists(atPath: legacy.path, isDirectory: &legacyIsDir)
+
+        if migratedRoots.contains(key) {
+            return currentExists || !(legacyExists && legacyIsDir.boolValue) ? current : legacy
+        }
+        if currentExists {
+            migratedRoots.insert(key)
+            return current
+        }
+        if legacyExists && legacyIsDir.boolValue {
+            do {
+                try fm.moveItem(at: legacy, to: current)
+                try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: current.path)
+                migratedRoots.insert(key)
+                return current
+            } catch {
+                return legacy
+            }
+        }
+        migratedRoots.insert(key)
+        return current
+    }
+}
+
 final class PreferenceFile {
     let directory: URL
     var value: NativePreferences
     let imported: Bool
     private(set) var readError = false
     init(directory: URL? = nil) {
-        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Mail Lite")
-        self.directory = directory ?? support.appendingPathComponent("Native")
+        let legacyParent = AtlasStorage.appSupportRoot.appendingPathComponent(AtlasStorage.legacyParentName, isDirectory: true)
+        self.directory = directory ?? AtlasStorage.defaultDirectory
         let file = self.directory.appendingPathComponent("preferences.json")
         imported = false
         value = .init()
         do {
             if let saved = try Self.read(file) {
                 value = saved
-            } else if directory == nil, let legacy = try Self.read(support.appendingPathComponent("preferences.json")) {
+            } else if directory == nil, let legacy = try Self.read(legacyParent.appendingPathComponent("preferences.json")) {
                 // Electron browser sessions cannot migrate into the native client.
                 value = legacy
                 value.accounts = []

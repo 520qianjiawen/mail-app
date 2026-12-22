@@ -63,9 +63,11 @@ struct RootView: View {
         }
         .sheet(item: $atlas.intake) { AtlasIntakeEditor(crm: atlas, seed: $0) }
         .sheet(isPresented: $atlas.importing, onDismiss: { atlas.candidateDetails = [] }) {
+            let ownDomains = atlas.effectiveSourceDomains(mail: state)
             AtlasImportEditor(crm: atlas, mail: state, allowAccount: { atlas.data.configuration.includes($0) },
-                sourceNames: atlas.data.configuration.sourceNames, classify: {
-                    atlas.data.configuration.category(submission: $0.submissionURL, mailbox: $0.account, original: $0.inquiry.source)
+                sourceNames: atlas.data.configuration.effectiveSourceNames(extraDomains: ownDomains), classify: {
+                    let perAccount = atlas.effectiveSourceDomains(for: $0.account, mail: state)
+                    return atlas.data.configuration.category(submission: $0.submissionURL, mailbox: $0.account, original: $0.inquiry.source, extraDomains: perAccount)
                 }, seedDetails: atlas.candidateDetails)
         }
         .sheet(isPresented: $atlas.settingUp) {
@@ -90,7 +92,8 @@ struct RootView: View {
             atlas.startPreviewIfNeeded(state)
             atlas.refreshReplyCounts(state)
             atlas.prepareProductionIntake(state)
-            state.useAtlasConfiguration(atlas.data.configuration, linked: Set(atlas.data.links.map(\.key)))
+            state.useAtlasConfiguration(atlas.data)
+            atlas.automaticallyFile(state)
             atlas.reminders.update(atlas.data, enabled: state.preferences.value.notificationsEnabled, fixture: state.fixture)
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("AtlasConfirmedMailReply"))) { event in
@@ -106,6 +109,8 @@ struct RootView: View {
             atlas.refreshReplyCounts(state, force: true)
         }
         .onChange(of: state.atlasCandidates.map(\.key)) { _, _ in atlas.automaticallyFile(state) }
+        .onChange(of: state.atlasIntakeRefresh) { _, _ in atlas.automaticallyFile(state) }
+        .onChange(of: atlas.busy) { _, busy in if !busy { atlas.automaticallyFile(state) } }
         .onChange(of: state.detail?.message.key) { _, _ in atlas.inspector = false }
         .environmentObject(state)
         .environment(\.atlasStages, atlas.cachedStages)
