@@ -4,6 +4,7 @@ import AppKit
 struct SidebarView: View {
     @ObservedObject var state: AppState
     @ObservedObject var atlas: AtlasWorkspace
+    @State private var showingIMAPSheet = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -35,6 +36,18 @@ struct SidebarView: View {
         }
         .background(ColumnBackground(material: .sidebar))
         .overlay(alignment: .trailing) { Rectangle().fill(Palette.hairline).frame(width: 0.5) }
+        .sheet(isPresented: $showingIMAPSheet) {
+            IMAPAccountEditorView(
+                existingAccount: nil,
+                onSave: { name, config, password in
+                    state.addIMAPSMTPAccount(name: name, config: config, password: password)
+                    showingIMAPSheet = false
+                },
+                onCancel: {
+                    showingIMAPSheet = false
+                }
+            )
+        }
     }
 
     private var header: some View {
@@ -243,7 +256,7 @@ struct SidebarView: View {
                 Menu {
                     Button("Zoho（OAuth 登录）") { state.addZohoOAuthAccount() }
                     Button("Zoho（网页登录）…") { addAccount() }
-                    Button("通用邮箱（IMAP / SMTP）…") { state.showSettings() }
+                    Button("通用邮箱（IMAP / SMTP）…") { openIMAPAccountEditor() }
                 } label: {
                     Image(systemName: "plus")
                         .font(.system(size: 11.5))
@@ -330,6 +343,14 @@ struct SidebarView: View {
         if folder.systemName == "Outbox" { return state.outboxItems(accountID: account.id).count }
         if ["Sent", "Trash", "Templates"].contains(folder.systemName) { return 0 }
         return state.folderUnread(account.id, folder)
+    }
+
+    private func openIMAPAccountEditor() {
+        #if ATLAS_PREVIEW
+        state.status = "Atlas Desk 测试版只使用本地测试邮箱。"
+        return
+        #endif
+        showingIMAPSheet = true
     }
 
     private func addAccount() {

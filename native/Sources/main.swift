@@ -139,12 +139,11 @@ import UserNotifications
         guard Bundle.main.url(forResource: "Assets", withExtension: "car") == nil,
               let iconURL = Bundle.main.url(forResource: "MailLite", withExtension: "icns"),
               let icon = NSImage(contentsOf: iconURL) else { return }
-        let tile = NSApp.dockTile
-        let view = NSImageView(frame: NSRect(origin: .zero, size: tile.size))
-        view.image = icon
-        view.imageScaling = .scaleProportionallyUpOrDown
-        tile.contentView = view
-        tile.display()
+        // Assigning a custom dockTile.contentView suppresses the system unread badgeLabel.
+        // Set applicationIconImage instead so macOS still renders the native red badge.
+        NSApp.dockTile.contentView = nil
+        NSApp.applicationIconImage = icon
+        NSApp.dockTile.display()
     }
 
     // MARK: Menu
